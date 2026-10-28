@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Install localcua on a Mac: llama.cpp (Metal) via Homebrew, then a Python venv.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ "$(uname)" != "Darwin" ]]; then
+  echo "Note: this is not macOS. localcua will install, but drives a simulated screen."
+fi
+
+if [[ "$(uname)" == "Darwin" ]]; then
+  if ! command -v brew >/dev/null 2>&1; then
+    echo "Homebrew is needed for llama.cpp. Install it from https://brew.sh and re-run this script."
+    exit 1
+  fi
+  if ! command -v llama-server >/dev/null 2>&1; then
+    echo "Installing llama.cpp (llama-server with Metal)..."
+    brew install llama.cpp
+  fi
+fi
+
+PY=""
+for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+  if command -v "$candidate" >/dev/null 2>&1 &&
+     "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+    PY="$candidate"
+    break
+  fi
+done
+if [[ -z "$PY" ]]; then
+  echo "Python 3.10 or newer is needed: brew install python@3.12"
+  exit 1
+fi
+
+"$PY" -m venv .venv
+.venv/bin/python -m pip install --upgrade pip >/dev/null
+if [[ "$(uname)" == "Darwin" ]]; then
+  .venv/bin/python -m pip install -e ".[window]"
+else
+  .venv/bin/python -m pip install -e .
+fi
+
+cat <<'EOF'
+
+localcua is installed.
+
+  source .venv/bin/activate
+  localcua setup            # pick and download a model in the terminal (or use the app)
+  localcua app --window     # open the app in its own window
+
+The first time the agent acts, macOS asks for Screen Recording and Accessibility
+permission for the app that runs localcua (Terminal, iTerm, or Python).
+EOF

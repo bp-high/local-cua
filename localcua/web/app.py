@@ -1,0 +1,643 @@
+"""The localcua app: a local web UI + JSON API around the agent."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import threading
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Callable, Optional
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from localcua import __version__, system
+from localcua.agent.loop import AgentSession
+from localcua.agent.model_client import ModelClient
+from localcua.computer import Computer, default_computer
+from localcua.config import (
+    Paths,
+    Settings,
+    effective_instructions,
+    load_settings,
+    read_instructions,
+    save_settings,
+)
+from localcua.decide.router import DecisionRouter
+from localcua.memory.learner import Learner
+from localcua.memory.skills import Skill, SkillLibrary
+from localcua.memory.store import KINDS, MemoryStore
+from localcua.models.catalog import MODELS, catalog_for, get_model
+from localcua.models.download import DownloadCancelled, download_model, files_for
+from localcua.models.server import ModelServer
+from localcua.permissions import CAPABILITY_LABELS
+from localcua.web.events import EventBus, WebChannel, WindowController
+
+STATIC = Path(__file__).parent / "static"
+
+
+MASK = "••••"
+
+
+def public_settings(settings: Settings) -> dict:
+    """Settings for the UI, with secrets reduced to a hint."""
+    data = settings.model_dump()
+    key = data["decisions"]["jev_api_key"]
+    data["decisions"]["jev_api_key"] = (MASK + key[-4:]) if key else ""
+    return data
+
+
+def deep_merge(base: dict, patch: dict) -> dict:
+    out = dict(base)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class AppState:
+    def __init__(self, paths: Paths, computer: Optional[Computer] = None,
+                 client_factory: Optional[Callable[[], ModelClient]] = None):
+        self.paths = paths.ensure()
+        self.settings: Settings = load_settings(paths)
+        self.bus = EventBus()
+        self.window = WindowController(lambda: self.settings.agent.hide_window_while_running)
+        self.channel = WebChannel(self.bus, lambda: self.settings.agent.notify, self.window)
+        self.store = MemoryStore(paths.memory_db)
+        self.skills = SkillLibrary(paths.skills)
+        self.skills.seed_starters()
+        read_instructions(paths)
+        self.server = ModelServer(paths, lambda: self.settings)
+        self._computer = computer
+        self._client_factory = client_factory
+        self._client: Optional[ModelClient] = None
+        self.session: Optional[AgentSession] = None
+        self.chat_id = uuid.uuid4().hex[:12]
+        self.run_thread: Optional[threading.Thread] = None
+        self.download: dict = {"state": "idle"}
+        self.download_cancel = threading.Event()
+        self.learner = Learner(self.store, self.client, self.bus.publish)
+        self._sysinfo: Optional[system.SystemInfo] = None
+
+    # -- helpers ----------------------------------------------------------
+    def save(self) -> None:
+        save_settings(self.paths, self.settings)
+
+    def sysinfo(self, refresh: bool = False) -> system.SystemInfo:
+        if self._sysinfo is None or refresh:
+            self._sysinfo = system.detect(self.settings.server.binary)
+        return self._sysinfo
+
+    def computer(self) -> Computer:
+        if self._computer is None:
+            a = self.settings.agent
+            self._computer = default_computer(a.screenshot_max_width, a.detect_browser_url)
+        return self._computer
+
+    def client(self) -> ModelClient:
+        if self._client_factory:
+            return self._client_factory()
+        base, name = self.server.base_url, self.server.model_name
+        if self._client is None or self._client.base_url != base or self._client.model != name:
+            self._client = ModelClient(base, name)
+        return self._client
+
+    @property
+    def running(self) -> bool:
+        return self.run_thread is not None and self.run_thread.is_alive()
+
+    def os_permissions(self) -> Optional[dict]:
+        if not system.IS_MAC:
+            return None
+        try:
+            from localcua.computer.macos import permission_status
+
+            return permission_status()
+        except Exception:
+            return None
+
+    def catalog(self) -> list[dict]:
+        info = self.sysinfo()
+        raisable = max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
+        cat = catalog_for(info.gpu_limit_gb, raisable)
+        for m in cat:
+            spec = MODELS[m["id"]]
+            for v in m["variants"]:
+                v["downloaded"] = files_for(self.paths.models, spec, spec.variant(v["id"])).exist()
+                v["selected"] = (self.settings.model_id == m["id"]
+                                 and self.settings.variant_id == v["id"])
+        return cat
+
+    def state(self) -> dict:
+        info = self.sysinfo()
+        return {
+            "version": __version__,
+            "system": info.to_dict(),
+            "settings": public_settings(self.settings),
+            "capabilities": {k.value: v for k, v in CAPABILITY_LABELS.items()},
+            "catalog": self.catalog(),
+            "download": self.download,
+            "server": self.server.status(),
+            "os_permissions": self.os_permissions(),
+            "running": self.running,
+            "chat_id": self.chat_id,
+            "memory": self.store.stats(),
+            "skills": len(self.skills.all()),
+            "simulated_screen": type(self.computer()).__name__ == "FakeComputer",
+        }
+
+    # -- model download / server ----------------------------------------------
+    def start_download(self, model_id: str, variant_id: str) -> None:
+        if self.download.get("state") == "running":
+            raise HTTPException(409, "A download is already running.")
+        model = get_model(model_id)
+        variant = model.variant(variant_id)
+        self.download_cancel.clear()
+        self.download = {"state": "running", "model_id": model_id, "variant_id": variant_id,
+                         "label": "", "done": 0, "total": 0, "error": ""}
+        self.bus.publish({"type": "download", **self.download})
+
+        def progress(label: str, done: int, total: int) -> None:
+            self.download.update(label=label, done=done, total=total)
+            self.bus.publish({"type": "download", **self.download})
+
+        def job() -> None:
+            try:
+                download_model(self.paths.models, model, variant, progress, self.download_cancel)
+                self.download["state"] = "done"
+                self.bus.publish({"type": "download", **self.download})
+                self.use_model(model_id, variant_id)
+            except DownloadCancelled:
+                self.download["state"] = "cancelled"
+                self.bus.publish({"type": "download", **self.download})
+            except Exception as exc:
+                self.download.update(state="error", error=f"{type(exc).__name__}: {exc}")
+                self.bus.publish({"type": "download", **self.download})
+
+        threading.Thread(target=job, name="download", daemon=True).start()
+
+    def use_model(self, model_id: str, variant_id: str) -> None:
+        model = get_model(model_id)
+        if not files_for(self.paths.models, model, model.variant(variant_id)).exist():
+            raise HTTPException(400, "That model is not downloaded yet.")
+        changed = (self.settings.model_id, self.settings.variant_id) != (model_id, variant_id)
+        self.settings.model_id, self.settings.variant_id = model_id, variant_id
+        self.save()
+        self.bus.publish({"type": "model_selected", "model_id": model_id, "variant_id": variant_id})
+        if changed and not self.server.external:
+            self.server.stop()
+            self.session = None
+        if self.settings.server.autostart:
+            self.start_server()
+
+    def start_server(self) -> None:
+        def job() -> None:
+            self.server.start(wait=True, on_state=lambda st: self.bus.publish({"type": "server", **st}))
+
+        threading.Thread(target=job, name="server-start", daemon=True).start()
+
+    def ensure_server(self) -> bool:
+        if self._client_factory:
+            return True
+        if self.server.status()["state"] == "ready" and self.server.healthy():
+            return True
+        if self.server.external:
+            st = self.server.start()
+            return st["state"] == "ready"
+        if not self.settings.model_id:
+            return False
+        self.bus.publish({"type": "server", **self.server.status(), "state": "starting"})
+        st = self.server.start(wait=True,
+                               on_state=lambda s: self.bus.publish({"type": "server", **s}))
+        return st["state"] == "ready"
+
+    # -- chat ---------------------------------------------------------------
+    def new_router(self) -> DecisionRouter:
+        return DecisionRouter(lambda: self.settings, self.store,
+                              base_url=lambda: self.client().base_url,
+                              model=lambda: self.client().model, emit=self.bus.publish)
+
+    def new_session(self) -> AgentSession:
+        return AgentSession(
+            settings=lambda: self.settings,
+            computer=self.computer(),
+            client=self.client(),
+            store=self.store,
+            skills=self.skills,
+            instructions=lambda: effective_instructions(self.paths),
+            channel=self.channel,
+            chat_id=self.chat_id,
+            screenshot_dir=self.paths.screenshots,
+            router=self.new_router(),
+        )
+
+    def chat(self, text: str) -> None:
+        if self.running:
+            raise HTTPException(409, "The agent is already working. Stop it or wait.")
+        perms = self.os_permissions()
+        if perms is not None and not (perms["screen"] and perms["accessibility"]):
+            missing = [n for n, ok in (("Screen Recording", perms["screen"]),
+                                       ("Accessibility", perms["accessibility"])) if not ok]
+            raise HTTPException(
+                412, f"Grant {' and '.join(missing)} permission first (Permissions tab).")
+        self.bus.publish({"type": "user_message", "text": text})
+
+        def job() -> None:
+            if not self.ensure_server():
+                st = self.server.status()
+                self.bus.publish({"type": "run_finished", "status": "failed", "episode_id": 0,
+                                  "steps": 0, "answer": "The model server is not ready. "
+                                  + (st.get("error") or "Open Setup to download and start a model.")})
+                return
+            if self.session is None:
+                self.session = self.new_session()
+            else:
+                self.session.client = self.client()
+            result = self.session.send(text)
+            learn = self.settings.learning
+            if learn.enabled and result.status == "answered":
+                try:
+                    self.learner.record_trace(result.episode_id)
+                except Exception as exc:
+                    self.bus.publish({"type": "log", "level": "warning", "text": f"Could not save replay: {exc}"})
+            if (learn.enabled and learn.learn_from_unrated_success and result.status == "answered"
+                    and result.steps - result.fast_steps > 1):
+                self.reflect(result.episode_id, block=True)
+
+        self.run_thread = threading.Thread(target=job, name="agent-run", daemon=True)
+        self.run_thread.start()
+
+    def reflect(self, episode_id: int, block: bool = False) -> None:
+        def job() -> None:
+            self.bus.publish({"type": "learning", "episode_id": episode_id})
+            try:
+                self.learner.reflect(episode_id)
+            except Exception as exc:
+                self.bus.publish({"type": "log", "level": "warning",
+                                  "text": f"Could not learn from run {episode_id}: {exc}"})
+            finally:
+                self.bus.publish({"type": "learning_done", "episode_id": episode_id})
+
+        if block:
+            job()
+        else:
+            threading.Thread(target=job, name="learner", daemon=True).start()
+
+    def feedback(self, episode_id: int, rating: int, correction: str) -> None:
+        ep = self.store.get_episode(episode_id)
+        if not ep:
+            raise HTTPException(404, "No such run.")
+        self.store.rate_episode(episode_id, rating, correction.strip())
+        if correction.strip():
+            self.store.add_knowledge("lesson", "general", f"Correction for: {ep['task'][:120]}",
+                                     correction.strip(), source="user", episode_id=episode_id)
+        if not self.settings.learning.enabled:
+            return
+        if rating > 0:
+            self.learner.record_trace(episode_id)
+        if (rating > 0 and not ep["learned"]) or (rating < 0 and correction.strip()):
+            if not self.running:
+                self.reflect(episode_id)
+
+
+def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) -> FastAPI:
+    state = state or AppState(paths or Paths())
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        state.bus.bind(asyncio.get_running_loop())
+        yield
+        if state.session:
+            state.session.stop()
+        state.server.stop()
+
+    app = FastAPI(title="localcua", version=__version__, lifespan=lifespan)
+    app.state.localcua = state
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.middleware("http")
+    async def localhost_only(request: Request, call_next):
+        # Websites you visit can send requests to localhost. Refuse other Host
+        # names (DNS rebinding) and require a custom header on anything that
+        # changes state, which browsers only send cross-origin after a CORS
+        # preflight this server never approves.
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return JSONResponse({"detail": "Forbidden host."}, status_code=403)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("x-localcua") != "1":
+            return JSONResponse({"detail": "Missing X-Localcua header."}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/state")
+    def get_state():
+        return state.state()
+
+    @app.get("/api/events")
+    async def events(request: Request, after: int = 0):
+        last = request.headers.get("last-event-id")
+        if last and last.isdigit():
+            after = int(last)
+        q = state.bus.subscribe()
+
+        async def stream():
+            try:
+                for e in state.bus.history(after):
+                    yield f"id: {e['id']}\ndata: {json.dumps(e)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        e = await asyncio.wait_for(q.get(), timeout=15)
+                        yield f"id: {e['id']}\ndata: {json.dumps(e)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
+            finally:
+                state.bus.unsubscribe(q)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache"})
+
+    # -- models / server ----------------------------------------------------
+    @app.post("/api/models/download")
+    def download(body: dict = Body(...)):
+        try:
+            state.start_download(body["model_id"], body["variant_id"])
+        except KeyError as exc:
+            raise HTTPException(400, str(exc))
+        return state.download
+
+    @app.post("/api/models/download/cancel")
+    def cancel_download():
+        state.download_cancel.set()
+        return {"ok": True}
+
+    @app.post("/api/models/use")
+    def use_model(body: dict = Body(...)):
+        try:
+            state.use_model(body["model_id"], body["variant_id"])
+        except KeyError as exc:
+            raise HTTPException(400, str(exc))
+        return {"ok": True}
+
+    @app.delete("/api/models/{model_id}/{variant_id}")
+    def delete_model(model_id: str, variant_id: str):
+        try:
+            model = get_model(model_id)
+            variant = model.variant(variant_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        if (state.settings.model_id, state.settings.variant_id) == (model_id, variant_id):
+            state.server.stop()
+            state.settings.model_id = state.settings.variant_id = None
+            state.save()
+        files = files_for(state.paths.models, model, variant)
+        for p in (files.model, files.model.with_name(files.model.name + ".part")):
+            if p.exists():
+                p.unlink()
+        others = [v for v in model.variants if v.id != variant_id
+                  and files_for(state.paths.models, model, v).model.exists()]
+        if not others and files.mmproj.exists():
+            files.mmproj.unlink()
+        return {"ok": True}
+
+    @app.post("/api/server/start")
+    def server_start():
+        state.start_server()
+        return {"ok": True}
+
+    @app.post("/api/server/stop")
+    def server_stop():
+        st = state.server.stop()
+        state.bus.publish({"type": "server", **st})
+        return st
+
+    @app.get("/api/server/log")
+    def server_log(lines: int = 80):
+        return {"log": state.server.tail_log(lines)}
+
+    # -- system ------------------------------------------------------------
+    @app.post("/api/system/refresh")
+    def refresh():
+        state.sysinfo(refresh=True)
+        return state.state()
+
+    @app.post("/api/system/gpu-limit")
+    def gpu_limit(body: dict = Body(...)):
+        ok, message = system.raise_gpu_limit(int(body.get("mb") or state.sysinfo().suggested_gpu_limit_mb))
+        state.sysinfo(refresh=True)
+        if not ok:
+            raise HTTPException(400, message)
+        return {"ok": True, "message": message}
+
+    @app.post("/api/system/install-llama")
+    def install_llama():
+        brew = shutil.which("brew") or ("/opt/homebrew/bin/brew" if Path("/opt/homebrew/bin/brew").exists() else None)
+        if not brew:
+            raise HTTPException(400, "Homebrew not found. Install it from https://brew.sh, then run: brew install llama.cpp")
+
+        def job() -> None:
+            state.bus.publish({"type": "install", "state": "running", "line": "$ brew install llama.cpp"})
+            proc = subprocess.Popen([brew, "install", "llama.cpp"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            for line in proc.stdout:  # type: ignore[union-attr]
+                state.bus.publish({"type": "install", "state": "running", "line": line.rstrip()})
+            proc.wait()
+            state.sysinfo(refresh=True)
+            state.bus.publish({"type": "install", "state": "done" if proc.returncode == 0 else "error",
+                               "line": f"exit code {proc.returncode}"})
+
+        threading.Thread(target=job, name="brew", daemon=True).start()
+        return {"ok": True}
+
+    @app.post("/api/os-permissions/request")
+    def request_os_permission(body: dict = Body(...)):
+        if not system.IS_MAC:
+            raise HTTPException(400, "Only on macOS.")
+        from localcua.computer.macos import request_permission
+
+        request_permission(str(body.get("kind", "")))
+        return {"ok": True}
+
+    # -- settings / instructions / skills ---------------------------------------
+    @app.get("/api/settings")
+    def get_settings():
+        return public_settings(state.settings)
+
+    @app.put("/api/settings")
+    def put_settings(patch: dict = Body(...)):
+        key = (patch.get("decisions") or {}).get("jev_api_key")
+        if isinstance(key, str) and key.startswith(MASK):
+            patch["decisions"].pop("jev_api_key")  # unchanged masked value from the UI
+        merged = deep_merge(state.settings.model_dump(), patch)
+        try:
+            state.settings = Settings.model_validate(merged)
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
+        state.save()
+        if state._computer is not None and hasattr(state._computer, "max_width"):
+            state._computer.max_width = state.settings.agent.screenshot_max_width
+        if hasattr(state._computer, "detect_browser_url"):
+            state._computer.detect_browser_url = state.settings.agent.detect_browser_url
+        return public_settings(state.settings)
+
+    @app.get("/api/instructions")
+    def get_instructions():
+        return {"text": read_instructions(state.paths)}
+
+    @app.put("/api/instructions")
+    def put_instructions(body: dict = Body(...)):
+        state.paths.instructions.write_text(str(body.get("text", "")))
+        return {"ok": True}
+
+    @app.get("/api/skills")
+    def list_skills():
+        return [s.to_dict() for s in state.skills.all()]
+
+    @app.put("/api/skills/{name}")
+    def save_skill(name: str, body: dict = Body(...)):
+        def as_list(v):
+            return [x.strip() for x in v.split(",")] if isinstance(v, str) else list(v or [])
+
+        skill = Skill(
+            name=str(body.get("name") or name),
+            description=str(body.get("description", "")),
+            body=str(body.get("body", "")),
+            apps=[a for a in as_list(body.get("apps")) if a],
+            sites=[s for s in as_list(body.get("sites")) if s],
+            always=bool(body.get("always", False)),
+            enabled=bool(body.get("enabled", True)),
+        )
+        if not skill.description.strip():
+            raise HTTPException(400, "A skill needs a description that says when to use it.")
+        old = name if name != "_new" else None
+        return state.skills.save(skill, old_name=old).to_dict()
+
+    @app.delete("/api/skills/{name}")
+    def delete_skill(name: str):
+        if not state.skills.delete(name):
+            raise HTTPException(404, "No such skill.")
+        return {"ok": True}
+
+    # -- memory ------------------------------------------------------------
+    @app.get("/api/memory")
+    def list_memory(kind: str = "", q: str = ""):
+        return {"items": state.store.list_knowledge(kind or None, q), "stats": state.store.stats()}
+
+    @app.post("/api/memory")
+    def add_memory(body: dict = Body(...)):
+        kind = body.get("kind", "fact")
+        if kind not in KINDS:
+            raise HTTPException(400, f"kind must be one of {KINDS}")
+        text = str(body.get("body", "")).strip()
+        if not text:
+            raise HTTPException(400, "Memory text is empty.")
+        kid = state.store.add_knowledge(kind, str(body.get("scope") or "general"),
+                                        str(body.get("title") or text[:80]), text, source="user",
+                                        pinned=bool(body.get("pinned", False)))
+        return state.store.get_knowledge(kid)
+
+    @app.patch("/api/memory/{kid}")
+    def patch_memory(kid: int, body: dict = Body(...)):
+        if not state.store.get_knowledge(kid):
+            raise HTTPException(404, "No such memory.")
+        try:
+            state.store.update_knowledge(kid, **body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return state.store.get_knowledge(kid)
+
+    @app.delete("/api/memory/{kid}")
+    def delete_memory(kid: int):
+        state.store.delete_knowledge(kid)
+        return {"ok": True}
+
+    @app.get("/api/decisions")
+    def decisions():
+        cfg = state.settings.decisions
+        return {
+            "stats": state.store.decision_stats(),
+            "traces": state.store.list_traces(),
+            "jev_key_set": bool(cfg.jev_api_key or os.environ.get("TYPESAFE_API_KEY")),
+            "ax_available": hasattr(state.computer(), "ax_snapshot"),
+        }
+
+    @app.delete("/api/traces/{trace_id}")
+    def delete_trace(trace_id: int):
+        state.store.delete_trace(trace_id)
+        return {"ok": True}
+
+    @app.get("/api/decisions/preview")
+    def preview_elements():
+        """What fast deciders would see right now: the frontmost app's controls."""
+        comp = state.computer()
+        if not hasattr(comp, "ax_snapshot"):
+            raise HTTPException(400, "This computer has no Accessibility view.")
+        try:
+            obs = comp.ax_snapshot(state.settings.decisions.ax_max_elements)
+        except Exception as exc:
+            raise HTTPException(500, f"Could not read the screen's controls: {exc}") from exc
+        if obs is None:
+            return {"app": "", "elements": []}
+        return {"app": obs.app, "title": obs.title, "url": obs.url,
+                "elements": [e.describe() for e in obs.elements], "text": obs.text[:1500]}
+
+    @app.get("/api/episodes")
+    def episodes(limit: int = 50):
+        return state.store.list_episodes(limit)
+
+    @app.get("/api/episodes/{episode_id}")
+    def episode(episode_id: int):
+        ep = state.store.get_episode(episode_id)
+        if not ep:
+            raise HTTPException(404, "No such run.")
+        return ep
+
+    @app.post("/api/episodes/{episode_id}/feedback")
+    def feedback(episode_id: int, body: dict = Body(...)):
+        state.feedback(episode_id, int(body.get("rating", 0)), str(body.get("correction", "")))
+        return {"ok": True}
+
+    # -- chat ----------------------------------------------------------------
+    @app.post("/api/chat")
+    def chat(body: dict = Body(...)):
+        text = str(body.get("text", "")).strip()
+        if not text:
+            raise HTTPException(400, "Empty message.")
+        state.chat(text)
+        return {"ok": True}
+
+    @app.post("/api/chat/stop")
+    def stop():
+        if state.session:
+            state.session.stop()
+        return {"ok": True}
+
+    @app.post("/api/chat/new")
+    def new_chat():
+        if state.running:
+            raise HTTPException(409, "Stop the current task first.")
+        state.session = None
+        state.chat_id = uuid.uuid4().hex[:12]
+        state.bus.publish({"type": "chat_reset", "chat_id": state.chat_id})
+        return {"chat_id": state.chat_id}
+
+    @app.post("/api/requests/{request_id}")
+    def resolve(request_id: str, body: dict = Body(...)):
+        value = body.get("text") if "text" in body else bool(body.get("approved"))
+        if not state.channel.resolve(request_id, value):
+            raise HTTPException(404, "That request is no longer pending.")
+        return {"ok": True}
+
+    return app

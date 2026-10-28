@@ -1,0 +1,166 @@
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from localcua.agent.model_client import ModelReply
+from localcua.computer.fake import FakeComputer
+from localcua.web.app import AppState, create_app
+
+from conftest import ScriptedClient, call
+
+H = {"X-Localcua": "1"}
+
+
+@pytest.fixture
+def app_state(paths):
+    scripted = ScriptedClient([
+        call("open_app", name="Notes"),
+        call("answer", content="Opened Notes."),
+    ])
+    state = AppState(paths, computer=FakeComputer(), client_factory=lambda: scripted)
+    state.settings.agent.settle_seconds = 0
+    state.settings.agent.stream = False
+    state.scripted = scripted
+    return state
+
+
+@pytest.fixture
+def client(app_state):
+    with TestClient(create_app(app_state), base_url="http://127.0.0.1:8765") as c:
+        yield c
+
+
+def wait_idle(state, timeout=10):
+    end = time.time() + timeout
+    while state.running and time.time() < end:
+        time.sleep(0.02)
+    assert not state.running
+
+
+def test_state(client):
+    st = client.get("/api/state").json()
+    assert [m["id"] for m in st["catalog"]] == ["holo4-35b-a3b", "holo4-27b"]
+    assert st["settings"]["permissions"]["shell"] == "ask"
+    assert st["simulated_screen"] is True
+    assert st["skills"] >= 2  # starter skills
+
+
+def test_guard_rejects_foreign_hosts_and_missing_header(app_state):
+    with TestClient(create_app(app_state), base_url="http://evil.example") as c:
+        assert c.get("/api/state").status_code == 403
+    with TestClient(create_app(app_state), base_url="http://localhost:8765") as c:
+        assert c.get("/api/state").status_code == 200
+        assert c.post("/api/chat", json={"text": "hi"}).status_code == 403
+
+
+def test_index_served(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "localcua" in r.text
+    assert client.get("/static/app.js").status_code == 200
+
+
+def test_chat_run_feedback_and_learning(client, app_state):
+    app_state.settings.learning.learn_from_unrated_success = False
+    r = client.post("/api/chat", json={"text": "open notes"}, headers=H)
+    assert r.status_code == 200
+    wait_idle(app_state)
+    history = app_state.bus.history()
+    types = [e["type"] for e in history]
+    assert types[0] == "user_message"
+    assert "run_started" in types and "screenshot" in types and "run_finished" in types
+    finished = next(e for e in history if e["type"] == "run_finished")
+    assert finished["status"] == "answered" and finished["answer"] == "Opened Notes."
+    # the run's steps were saved for replay
+    learned = [e for e in history if e["type"] == "learned"]
+    assert learned and learned[-1]["items"][0]["kind"] == "replay"
+    assert client.get("/api/decisions").json()["traces"][0]["steps"] == [{"op": "OPEN_APP", "name": "Notes"}]
+    eps = client.get("/api/episodes").json()
+    assert eps[0]["task"] == "open notes" and eps[0]["status"] == "answered"
+
+    # 👍 triggers reflection into a playbook
+    app_state.scripted.replies.append(ModelReply(
+        content='{"success": true, "playbook": {"scope": "Notes", "title": "Open Notes", '
+                '"steps": "1. open_app Notes"}, "facts": [], "lessons": []}'))
+    r = client.post(f"/api/episodes/{eps[0]['id']}/feedback", json={"rating": 1}, headers=H)
+    assert r.status_code == 200
+    end = time.time() + 5
+    while time.time() < end and not client.get("/api/memory?kind=playbook").json()["items"]:
+        time.sleep(0.05)
+    items = client.get("/api/memory?kind=playbook").json()["items"]
+    assert items and items[0]["title"] == "Open Notes"
+
+    # a correction becomes a lesson verbatim
+    client.post(f"/api/episodes/{eps[0]['id']}/feedback",
+                json={"rating": -1, "correction": "Use Spotlight instead"}, headers=H)
+    lessons = client.get("/api/memory?kind=lesson").json()["items"]
+    assert any(i["body"] == "Use Spotlight instead" for i in lessons)
+
+
+def test_approval_round_trip(client, app_state):
+    app_state.scripted.replies[:] = [call("run_shell", command="echo hi"), call("answer", content="done")]
+    client.post("/api/chat", json={"text": "say hi"}, headers=H)
+    end = time.time() + 5
+    req = None
+    while time.time() < end and req is None:
+        req = next((e for e in app_state.bus.history() if e["type"] == "approval"), None)
+        time.sleep(0.02)
+    assert req and req["detail"] == "echo hi"
+    assert client.post(f"/api/requests/{req['request_id']}", json={"approved": True}, headers=H).status_code == 200
+    wait_idle(app_state)
+    tool_msg = app_state.session.messages[-4]
+    assert tool_msg["role"] == "tool" and "exit code 0" in tool_msg["content"]
+
+
+def test_stop_and_new_chat(client, app_state):
+    app_state.scripted.replies[:] = [call("ask_user", question="which?")]
+    client.post("/api/chat", json={"text": "do it"}, headers=H)
+    end = time.time() + 5
+    while time.time() < end and not any(e["type"] == "question" for e in app_state.bus.history()):
+        time.sleep(0.02)
+    assert client.post("/api/chat/new", headers=H).status_code == 409
+    client.post("/api/chat/stop", headers=H)
+    wait_idle(app_state)
+    assert app_state.bus.history()[-1]["status"] == "stopped"
+    r = client.post("/api/chat/new", headers=H)
+    assert r.status_code == 200 and app_state.session is None
+
+
+def test_settings_skills_memory_crud(client):
+    r = client.put("/api/settings", json={"agent": {"max_steps": 12}, "permissions": {"shell": "deny"}}, headers=H)
+    assert r.status_code == 200
+    s = client.get("/api/settings").json()
+    assert s["agent"]["max_steps"] == 12 and s["permissions"]["shell"] == "deny"
+    assert s["agent"]["temperature"] == 0.8  # untouched fields survive a partial update
+    assert client.put("/api/settings", json={"permissions": {"shell": "maybe"}}, headers=H).status_code == 400
+
+    body = {"name": "Jira Ticket", "description": "Use when filing a Jira ticket", "apps": "Google Chrome",
+            "sites": "acme.atlassian.net", "body": "Use project OPS", "always": False, "enabled": True}
+    saved = client.put("/api/skills/_new", json=body, headers=H).json()
+    assert saved["name"] == "jira-ticket" and saved["sites"] == ["acme.atlassian.net"]
+    body["name"] = "jira"
+    client.put("/api/skills/jira-ticket", json=body, headers=H)
+    names = [s["name"] for s in client.get("/api/skills").json()]
+    assert "jira" in names and "jira-ticket" not in names
+    assert client.delete("/api/skills/jira", headers=H).status_code == 200
+
+    m = client.post("/api/memory", json={"kind": "fact", "scope": "general", "body": "My name is Sam",
+                                         "pinned": True}, headers=H).json()
+    assert m["pinned"] == 1 and m["source"] == "user"
+    client.patch(f"/api/memory/{m['id']}", json={"disabled": True}, headers=H)
+    assert client.get("/api/memory").json()["items"][0]["disabled"] == 1
+    client.delete(f"/api/memory/{m['id']}", headers=H)
+    assert client.get("/api/memory").json()["items"] == []
+
+    client.put("/api/instructions", json={"text": "Prefer Chrome."}, headers=H)
+    assert client.get("/api/instructions").json()["text"] == "Prefer Chrome."
+
+
+def test_chat_without_model_reports_setup_needed(paths):
+    state = AppState(paths, computer=FakeComputer())
+    with TestClient(create_app(state), base_url="http://127.0.0.1") as c:
+        c.post("/api/chat", json={"text": "hi"}, headers=H)
+        wait_idle(state)
+        last = state.bus.history()[-1]
+        assert last["type"] == "run_finished" and last["status"] == "failed"
+        assert "Setup" in last["answer"] or "model" in last["answer"].lower()

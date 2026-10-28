@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>localcua</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <nav class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="10" r="2.2" fill="currentColor"/></svg>
+      <span>localcua</span>
+    </div>
+    <button class="nav active" data-view="chat">Chat</button>
+    <button class="nav" data-view="setup">Model</button>
+    <button class="nav" data-view="permissions">Permissions</button>
+    <button class="nav" data-view="skills">Skills &amp; instructions</button>
+    <button class="nav" data-view="memory">Memory</button>
+    <button class="nav" data-view="settings">Settings</button>
+    <div class="sidebar-foot">
+      <div class="pill" id="server-pill"><span class="dot"></span><span id="server-label">No model</span></div>
+      <div class="muted small" id="version"></div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- CHAT -->
+    <section class="view active" id="view-chat">
+      <header class="topbar">
+        <div>
+          <h1>Chat</h1>
+          <div class="muted small" id="chat-sub">Ask for a task on your Mac. The agent sees your screen and acts with the permissions you grant.</div>
+        </div>
+        <div class="row">
+          <button class="btn ghost" id="new-chat">New chat</button>
+        </div>
+      </header>
+      <div class="banner warn hidden" id="chat-banner"></div>
+      <div class="messages" id="messages">
+        <div class="empty" id="chat-empty">
+          <h2>What should I do?</h2>
+          <p class="muted">Try “Open Notes and create a note titled Groceries with eggs and milk”, or
+            “Find the cheapest nonstop flight SFO→JFK next Friday on Google Flights”.</p>
+          <p class="muted small">Stop the agent anytime: press <kbd>Esc</kbd> twice, slam the mouse into the top-left corner, or press Stop.</p>
+        </div>
+      </div>
+      <form class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Message the agent…" autocomplete="off"></textarea>
+        <button class="btn primary" id="send" type="submit">Send</button>
+        <button class="btn danger hidden" id="stop" type="button">Stop</button>
+      </form>
+    </section>
+
+    <!-- SETUP -->
+    <section class="view" id="view-setup">
+      <header class="topbar"><div><h1>Model</h1>
+        <div class="muted small">Pick one of the two Holo4 models to download. They run fully on this Mac with llama.cpp and Metal.</div></div></header>
+      <div class="scroll">
+        <div class="card" id="system-card"></div>
+        <div class="grid2" id="model-cards"></div>
+        <div class="card hidden" id="download-card">
+          <div class="row between"><strong id="dl-title">Downloading</strong><button class="btn ghost small" id="dl-cancel">Pause</button></div>
+          <div class="progress"><div id="dl-bar"></div></div>
+          <div class="muted small" id="dl-text"></div>
+        </div>
+        <div class="card" id="server-card">
+          <div class="row between">
+            <div><strong>Model server</strong> <span class="muted small" id="server-detail"></span></div>
+            <div class="row">
+              <button class="btn small" id="server-start">Start</button>
+              <button class="btn ghost small" id="server-stop">Stop</button>
+              <button class="btn ghost small" id="server-log-btn">Log</button>
+            </div>
+          </div>
+          <pre class="log hidden" id="server-log"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- PERMISSIONS -->
+    <section class="view" id="view-permissions">
+      <header class="topbar"><div><h1>Permissions</h1>
+        <div class="muted small">What the agent may do. “Ask” pauses and waits for your approval in the chat.</div></div></header>
+      <div class="scroll">
+        <div class="card">
+          <h3>macOS access</h3>
+          <p class="muted small">Grant these to the app running localcua (Terminal, iTerm, or the localcua window), then restart it.</p>
+          <div id="os-perms"></div>
+        </div>
+        <div class="card">
+          <h3>What the agent may do</h3>
+          <div id="caps"></div>
+          <label class="check"><input type="checkbox" id="confirm-every"> Supervised mode: ask before every action</label>
+        </div>
+        <div class="grid2">
+          <div class="card">
+            <h3>Allowed folders</h3>
+            <p class="muted small">File tools can only read and write inside these. One per line.</p>
+            <textarea id="allowed-paths" rows="5"></textarea>
+          </div>
+          <div class="card">
+            <h3>Blocked apps</h3>
+            <p class="muted small">The agent never sees or touches these. Their screen is withheld from the model. One per line.</p>
+            <textarea id="blocked-apps" rows="5"></textarea>
+          </div>
+        </div>
+        <div class="row end"><button class="btn primary" id="save-perms">Save permissions</button></div>
+      </div>
+    </section>
+
+    <!-- SKILLS -->
+    <section class="view" id="view-skills">
+      <header class="topbar"><div><h1>Skills &amp; instructions</h1>
+        <div class="muted small">Teach the agent how you work. Instructions apply to every task; a skill is loaded when its description matches the task or the app or site on screen.</div></div></header>
+      <div class="scroll">
+        <div class="card">
+          <div class="row between"><h3>Always-on instructions</h3><button class="btn small" id="save-instructions">Save</button></div>
+          <textarea id="instructions" rows="8" class="mono"></textarea>
+        </div>
+        <div class="card">
+          <div class="row between"><h3>Skills</h3><button class="btn small" id="new-skill">New skill</button></div>
+          <div id="skills-list"></div>
+        </div>
+        <div class="card hidden" id="skill-editor">
+          <h3 id="skill-editor-title">New skill</h3>
+          <div class="form">
+            <label>Name <input id="sk-name" placeholder="expense-report"></label>
+            <label>When to use it <input id="sk-desc" placeholder="Use when the task is filing an expense report in Concur."></label>
+            <div class="grid2">
+              <label>Apps (comma separated) <input id="sk-apps" placeholder="Google Chrome, Safari"></label>
+              <label>Sites (comma separated) <input id="sk-sites" placeholder="concur.com"></label>
+            </div>
+            <div class="row">
+              <label class="check"><input type="checkbox" id="sk-always"> Load on every task</label>
+              <label class="check"><input type="checkbox" id="sk-enabled" checked> Enabled</label>
+            </div>
+            <label>Instructions <textarea id="sk-body" rows="10" class="mono" placeholder="1. Open https://…&#10;2. Click …"></textarea></label>
+            <div class="row end">
+              <button class="btn ghost" id="sk-cancel" type="button">Cancel</button>
+              <button class="btn danger ghost" id="sk-delete" type="button">Delete</button>
+              <button class="btn primary" id="sk-save" type="button">Save skill</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MEMORY -->
+    <section class="view" id="view-memory">
+      <header class="topbar"><div><h1>Memory</h1>
+        <div class="muted small">What the agent learned from your runs. Your 👍/👎 decide which memories keep being used.</div></div></header>
+      <div class="scroll">
+        <div class="stats" id="mem-stats"></div>
+        <div class="card">
+          <div class="row">
+            <input id="mem-q" placeholder="Search memory…" class="grow">
+            <select id="mem-kind"><option value="">All</option><option value="playbook">Playbooks</option><option value="fact">Facts</option><option value="lesson">Lessons</option></select>
+          </div>
+          <div id="mem-list"></div>
+        </div>
+        <div class="card">
+          <h3>Teach something directly</h3>
+          <div class="row wrap">
+            <select id="mem-new-kind"><option value="fact">Fact</option><option value="playbook">Playbook</option><option value="lesson">Lesson</option></select>
+            <input id="mem-new-scope" placeholder="App or site, e.g. Notes or github.com" class="grow">
+          </div>
+          <textarea id="mem-new-body" rows="3" placeholder="e.g. My team's Jira board is at https://acme.atlassian.net/jira/software/projects/OPS/boards/12"></textarea>
+          <div class="row end"><label class="check"><input type="checkbox" id="mem-new-pin"> Always recall</label><button class="btn primary" id="mem-add">Add</button></div>
+        </div>
+        <div class="card">
+          <h3>Replays</h3>
+          <p class="muted small">Successful runs saved step by step. The same request is fast-forwarded without the model; rate a run 👍 and it also replays with new values (“…called Groceries” → “…called Errands”).</p>
+          <div id="traces"></div>
+        </div>
+        <div class="card">
+          <h3>Recent runs</h3>
+          <div id="episodes"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view" id="view-settings">
+      <header class="topbar"><div><h1>Settings</h1></div></header>
+      <div class="scroll">
+        <div class="card"><h3>Agent</h3><div class="form grid2" id="set-agent"></div></div>
+        <div class="card" id="fast-card">
+          <div class="row between"><h3>Fast decisions</h3><span class="badge accent">System 1 → Holo4</span></div>
+          <p class="muted small">Cheap deciders take routine steps from the on-screen controls (macOS Accessibility), without a screenshot or a Holo4 call.
+            The first confident one acts; anything uncertain, finished, or consequential (Send, Delete, Buy…) goes to Holo4 and your approval rules.</p>
+          <label class="check"><input type="checkbox" id="fd-enabled"> Use fast decisions</label>
+          <div id="fd-chain" class="chain"></div>
+          <label class="small muted" style="display:block;margin-top:12px">Your own deciders, one per line, as <span class="mono">plugin:package.module:ClassName</span>
+            <textarea id="fd-plugins" rows="2" class="mono" placeholder="plugin:my_deciders:WorldModelScorer"></textarea></label>
+          <div class="form grid2" id="set-decisions" style="margin-top:12px"></div>
+          <div class="row between" style="margin-top:14px">
+            <h3 style="margin:0">How they are doing</h3>
+            <button class="btn ghost small" id="fd-preview-btn" type="button">Show what deciders see now</button>
+          </div>
+          <div id="fd-stats"></div>
+          <pre class="log hidden" id="fd-preview"></pre>
+        </div>
+        <div class="card"><h3>Learning</h3><div class="form grid2" id="set-learning"></div></div>
+        <div class="card"><h3>Model server</h3>
+          <p class="muted small">Changes apply the next time the server starts. To use LM Studio, vLLM or another OpenAI-compatible server instead of llama.cpp, set its base URL.</p>
+          <div class="form grid2" id="set-server"></div></div>
+        <div class="row end"><button class="btn primary" id="save-settings">Save settings</button></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

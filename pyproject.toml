@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "localcua"
+version = "0.1.0"
+description = "A local computer-use agent for macOS, powered by H Company's Holo4 models, that learns your apps and websites as you use it."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "httpx>=0.27",
+  "pillow>=10.0",
+  "pydantic>=2.5",
+  "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+  "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+  "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+window = ["pywebview>=5.0; sys_platform == 'darwin'"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+localcua = "localcua.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["localcua*"]
+
+[tool.setuptools.package-data]
+"localcua.web" = ["static/*"]
+"localcua.memory" = ["starter_skills/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
