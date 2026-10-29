@@ -3,8 +3,17 @@ import threading
 import httpx
 import pytest
 
-from localcua.models.catalog import HOLO4_35B
-from localcua.models.download import DownloadCancelled, download_file, download_model, files_for, hf_url
+from localcua.models.catalog import HOLO4_27B, Build
+from localcua.models.download import (
+    DownloadCancelled,
+    build_files,
+    delete_build,
+    download_build,
+    download_file,
+    hf_url,
+    list_downloads,
+    read_registry,
+)
 
 BLOB = bytes(range(256)) * 4096  # 1 MiB
 
@@ -37,9 +46,23 @@ def range_server(blob, fail_after=None, log=None):
     return handler
 
 
+def sized_server(sizes: dict[str, int]):
+    """Serves a file of the listed size for each path (by URL suffix)."""
+
+    def handler(request: httpx.Request):
+        name = request.url.path.split("/resolve/main/")[1]
+        blob = b"x" * sizes.get(name, 10)
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"content-length": str(len(blob))})
+        return httpx.Response(200, content=blob, headers={"content-length": str(len(blob))})
+
+    return handler
+
+
 def test_hf_url():
     assert hf_url("Hcompany/Holo4-27B-GGUF", "q4_k_m.gguf") == \
         "https://huggingface.co/Hcompany/Holo4-27B-GGUF/resolve/main/q4_k_m.gguf"
+    assert hf_url("unsloth/Q-GGUF", "BF16/a b.gguf").endswith("/resolve/main/BF16/a%20b.gguf")
 
 
 def test_download_resumes_after_connection_drop(tmp_path, monkeypatch):
@@ -73,11 +96,61 @@ def test_download_cancel_keeps_partial(tmp_path):
     assert not (tmp_path / "m.gguf").exists()
 
 
-def test_download_model_fetches_vision_encoder_and_weights(tmp_path):
-    client = httpx.Client(transport=httpx.MockTransport(range_server(b"x" * 1000)))
-    variant = HOLO4_35B.variant("iq3_m")
-    files = download_model(tmp_path, HOLO4_35B, variant, client=client)
-    assert files == files_for(tmp_path, HOLO4_35B, variant)
-    assert files.exist()
-    assert files.mmproj.parent.name == "Hcompany__Holo4-35B-A3B-GGUF"
-    assert files.model.name == "Holo4-35B-A3B.i1-IQ3_M.gguf"
+def gguf_build(quant, shards=1, mmproj=("Hcompany/Holo4-27B-GGUF", "mmproj.f16.gguf")):
+    files = [{"path": f"{quant}-0000{i + 1}-of-0000{shards}.gguf" if shards > 1 else f"{quant}.gguf",
+              "size": 100} for i in range(shards)]
+    return Build(id=f"r/repo:{quant}", model_id="holo4-27b", backend="gguf", repo="r/repo", quant=quant,
+                 source="test", files=files, mmproj_repo=mmproj[0], mmproj_file=mmproj[1], mmproj_size=20)
+
+
+def test_download_build_with_shards_and_vision_encoder(tmp_path):
+    b = gguf_build("BF16", shards=2)
+    sizes = {f["path"]: f["size"] for f in b.files} | {"mmproj.f16.gguf": 20}
+    progress = []
+    files = download_build(tmp_path, b, lambda *a: progress.append(a),
+                           client=httpx.Client(transport=httpx.MockTransport(sized_server(sizes))))
+    assert files.exist() and files.mmproj.name == "mmproj.f16.gguf"
+    assert files.primary == files.weights[0]
+    assert progress[-1][1] == progress[-1][2] == 220  # whole-build progress
+    reg = read_registry(tmp_path)
+    assert reg[b.id]["complete"] is True
+    [row] = list_downloads(tmp_path)
+    assert row["complete"] and row["disk_gb"] == 0.0 and row["build"]["quant"] == "BF16"
+
+
+def test_delete_keeps_a_vision_encoder_another_build_uses(tmp_path):
+    client = httpx.Client(transport=httpx.MockTransport(sized_server({})))
+    a, b = gguf_build("IQ3_M"), gguf_build("Q4_K_M")
+    download_build(tmp_path, a, client=client)
+    download_build(tmp_path, b, client=client)
+    fa, fb = build_files(tmp_path, a), build_files(tmp_path, b)
+    delete_build(tmp_path, a)
+    assert not fa.weights[0].exists() and fa.mmproj.exists()  # still needed by b
+    assert [r["build"]["id"] for r in list_downloads(tmp_path)] == [b.id]
+    freed = delete_build(tmp_path, b)
+    assert not fb.mmproj.exists() and freed >= 0
+    assert list_downloads(tmp_path) == []
+    assert not (tmp_path / "r__repo").exists()  # empty folders tidied
+
+
+def test_partial_download_is_listed_and_deletable(tmp_path):
+    b = gguf_build("Q4_K_M")
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(DownloadCancelled):
+        download_build(tmp_path, b, cancel=cancel, client=httpx.Client(transport=httpx.MockTransport(range_server(BLOB))))
+    [row] = list_downloads(tmp_path)
+    assert not row["complete"]
+    delete_build(tmp_path, b)
+    assert list_downloads(tmp_path) == []
+
+
+def test_mlx_build_downloads_the_model_folder(tmp_path):
+    b = Build(id="abenzerps/Holo4-27B-MLX:Holo4-27B-MLX-4bit", model_id=HOLO4_27B.id, backend="mlx",
+              repo="abenzerps/Holo4-27B-MLX", quant="4bit", source="abenzerps MLX", subdir="Holo4-27B-MLX-4bit",
+              files=[{"path": f"Holo4-27B-MLX-4bit/{n}", "size": 10}
+                     for n in ("config.json", "model.safetensors", "preprocessor_config.json")])
+    files = download_build(tmp_path, b, client=httpx.Client(transport=httpx.MockTransport(sized_server({}))))
+    assert files.mmproj is None
+    assert files.primary == tmp_path / "abenzerps__Holo4-27B-MLX" / "Holo4-27B-MLX-4bit"
+    assert (files.primary / "config.json").exists() and files.exist()

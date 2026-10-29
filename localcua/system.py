@@ -29,6 +29,7 @@ def _sysctl(name: str) -> Optional[str]:
 @dataclass
 class SystemInfo:
     is_mac: bool
+    apple_silicon: bool
     chip: str
     ram_gb: float
     gpu_limit_gb: float  # what Metal may wire right now
@@ -78,6 +79,7 @@ def detect(configured_llama: str = "") -> SystemInfo:
     suggested_mb = int(max(ram_gb - RECOMMENDED_RAISED_LIMIT_MARGIN_GB, ram_gb * 0.67) * 1024)
     return SystemInfo(
         is_mac=IS_MAC,
+        apple_silicon=IS_MAC and platform.machine() == "arm64",
         chip=chip,
         ram_gb=round(ram_gb, 1),
         gpu_limit_gb=round(gpu_limit_gb, 1),

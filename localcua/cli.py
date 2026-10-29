@@ -13,8 +13,14 @@ import webbrowser
 
 from localcua import __version__, system
 from localcua.config import Paths, effective_instructions, load_settings, read_instructions, save_settings
-from localcua.models.catalog import MODELS, catalog_for, get_model
-from localcua.models.download import DownloadCancelled, download_model, files_for
+from localcua.models.catalog import MODELS, Build, fit, get_model, recommend
+from localcua.models.download import (
+    DownloadCancelled,
+    build_files,
+    delete_build,
+    download_build,
+    list_downloads,
+)
 
 
 # -- terminal helpers -------------------------------------------------------------
@@ -53,21 +59,94 @@ FIT_LABEL = {"fits": "fits now", "needs_raise": "fits after raising GPU memory l
 
 # -- commands -----------------------------------------------------------------------
 
+def _hub(paths: Paths, refresh: bool = True):
+    from localcua.models.hub import HubIndex
+
+    hub = HubIndex(paths.models / "hub_cache.json")
+    if refresh:
+        print("Checking Hugging Face for builds...", end="", flush=True)
+        result = hub.refresh()
+        print(f" done{' (some repos unreachable; using cached or built-in lists)' if result['errors'] else ''}.")
+    return hub
+
+
+def _limits(info) -> tuple[float, float]:
+    return info.gpu_limit_gb, max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
+
+
+def _print_builds(builds: list[Build], info, paths: Paths, start: int = 1) -> list[Build]:
+    limit, raisable = _limits(info)
+    rec = {be: recommend(builds, limit, raisable, be) for be in ("gguf", "mlx")}
+    rec_ids = {r.id for r in rec.values() if r}
+    for i, b in enumerate(builds, start):
+        have = build_files(paths.models, b).exist()
+        flags = " ".join(x for x in ("recommended" if b.id in rec_ids else "", "downloaded" if have else "") if x)
+        print(f"  {i:>3}. {b.backend.upper():<4} {b.quant:<13} {b.source:<22} {b.download_gb:>6.1f} GB"
+              f"  needs ~{b.required_gb:>5.1f} GB  {FIT_LABEL[fit(b, limit, raisable)]:<36} {flags}")
+    return builds
+
+
+def _filter(builds: list[Build], info, args) -> list[Build]:
+    limit, raisable = _limits(info)
+    out = builds
+    if getattr(args, "backend", None):
+        out = [b for b in out if b.backend == args.backend]
+    if not getattr(args, "all", False):
+        out = [b for b in out if fit(b, limit, raisable) != "too_large"]
+    return out
+
+
 def cmd_models(args) -> int:
+    paths = Paths().ensure()
     info = system.detect()
-    raisable = max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
-    print(f"{info.chip} · {info.ram_gb} GB unified memory · GPU limit {info.gpu_limit_gb} GB\n")
-    paths = Paths()
-    for m in catalog_for(info.gpu_limit_gb, raisable):
-        spec = MODELS[m["id"]]
-        print(f"{m['name']}  ({m['id']}, {m['license']})\n  {m['summary']}")
-        for v in m["variants"]:
-            have = files_for(paths.models, spec, spec.variant(v["id"])).exist()
-            flags = " ".join(x for x in ("recommended" if v["recommended"] else "",
-                                          "downloaded" if have else "") if x)
-            print(f"    {v['id']:<8} {v['quant']:<8} {v['size_gb']:>5.1f} GB  needs ~{v['required_gb']:.1f} GB  "
-                  f"{FIT_LABEL[v['fit']]:<38} {flags}")
+    hub = _hub(paths, refresh=not args.offline)
+    print(f"\n{info.chip} · {info.ram_gb} GB unified memory · GPU limit {info.gpu_limit_gb} GB"
+          + ("" if args.all else "  (showing builds that fit; --all for everything)") + "\n")
+    for spec in MODELS.values():
+        if args.model and args.model != spec.id:
+            continue
+        builds = _filter(hub.builds(spec), info, args)
+        print(f"{spec.name}  ({spec.id}, {spec.license})\n  {spec.summary}")
+        if builds:
+            _print_builds(builds, info, paths)
+        else:
+            print("    (no builds fit this Mac)")
         print()
+    return 0
+
+
+def cmd_downloads(args) -> int:
+    paths = Paths().ensure()
+    settings = load_settings(paths)
+    rows = list_downloads(paths.models)
+    if not rows:
+        print("No models downloaded yet. Run: localcua setup")
+        return 0
+    total = 0.0
+    for i, r in enumerate(rows, 1):
+        b = r["build"]
+        state = "complete" if r["complete"] else "partial" if r["partial"] else "missing"
+        in_use = "  [in use]" if b["id"] == settings.variant_id else ""
+        spec = MODELS.get(b["model_id"])
+        print(f"  {i:>2}. {(spec.name if spec else b['model_id']):<14} {b['backend'].upper():<4} {b['quant']:<13} "
+              f"{b['source']:<22} {r['disk_gb']:>6.1f} GB  {state}{in_use}")
+        total += r["disk_gb"]
+    print(f"\n  {total:.1f} GB on disk in {paths.models}")
+    if args.delete:
+        try:
+            r = rows[int(args.delete) - 1]
+        except (ValueError, IndexError):
+            print(f"No download number {args.delete}.")
+            return 1
+        b = Build.from_dict(r["build"])
+        if not args.yes and not _yes(f"Delete {b.quant} ({b.source}), {r['disk_gb']} GB?"):
+            return 1
+        freed = delete_build(paths.models, b)
+        if settings.variant_id == b.id:
+            settings.model_id = settings.variant_id = None
+            settings.build = None
+            save_settings(paths, settings)
+        print(f"Deleted. Freed {freed} GB.")
     return 0
 
 
@@ -79,7 +158,10 @@ def cmd_setup(args) -> int:
     print(f"  Mac:        {info.chip}, macOS {info.macos_version or '?'}")
     print(f"  Memory:     {info.ram_gb} GB unified, GPU can use {info.gpu_limit_gb} GB"
           + (" (raised)" if info.gpu_limit_raised else " (macOS default)"))
-    print(f"  llama.cpp:  {info.llama_server or 'not installed'}\n")
+    print(f"  llama.cpp:  {info.llama_server or 'not installed'}")
+    from localcua.models.server import mlx_available
+
+    print(f"  MLX:        {'mlx-vlm installed' if mlx_available() else 'not installed (pip install localcua[mlx])'}\n")
     if not info.is_mac:
         print("  Note: this is not a Mac. The agent will drive a simulated screen.\n")
 
@@ -91,60 +173,53 @@ def cmd_setup(args) -> int:
         elif not brew:
             print("  Install Homebrew (https://brew.sh), then run: brew install llama.cpp\n")
 
-    raisable = max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
-    cat = catalog_for(info.gpu_limit_gb, raisable)
-    print("Which model do you want to download?\n")
-    for i, m in enumerate(cat, 1):
-        rec = next((v for v in m["variants"] if v["recommended"]), None)
-        print(f"  {i}. {m['name']}  [{m['license']}]")
-        print(f"     {m['summary']}")
-        print(f"     OSWorld {m['benchmarks']['OSWorld']}%  ·  "
-              + (f"recommended build {rec['quant']} ({rec['size_gb']} GB)" if rec else "no build fits"))
-        print()
-    choice = _ask("Model", "1")
+    hub = _hub(paths)
+    specs = list(MODELS.values())
+    print("\nWhich model do you want?\n")
+    for i, spec in enumerate(specs, 1):
+        bench = ", ".join(f"{k} {v}%" for k, v in spec.benchmarks.items())
+        print(f"  {i}. {spec.name}  [{spec.license}]\n     {spec.summary}\n     {bench}\n")
     try:
-        m = cat[int(choice) - 1]
+        spec = specs[int(_ask("Model", "1")) - 1]
     except (ValueError, IndexError):
         print("Not a valid choice.")
         return 1
-    spec = get_model(m["id"])
-    print(f"\nBuilds of {spec.name}:")
-    default = ""
-    for v in m["variants"]:
-        mark = "  <- recommended" if v["recommended"] else ""
-        if v["recommended"]:
-            default = v["id"]
-        print(f"  {v['id']:<8} {v['size_gb']:>5.1f} GB  quality: {v['quality']:<16} {FIT_LABEL[v['fit']]}{mark}")
-    vid = _ask("Build", default or m["variants"][0]["id"])
+    limit, raisable = _limits(info)
+    builds = [b for b in hub.builds(spec) if fit(b, limit, raisable) != "too_large"] or hub.builds(spec)
+    print(f"\nBuilds of {spec.name} for this Mac (GGUF runs in llama.cpp, MLX in mlx-vlm):\n")
+    _print_builds(builds, info, paths)
+    rec = recommend(builds, limit, raisable)
+    default = str(builds.index(rec) + 1) if rec in builds else "1"
     try:
-        variant = spec.variant(vid)
-    except KeyError:
+        build = builds[int(_ask("\nBuild number", default)) - 1]
+    except (ValueError, IndexError):
         print("Not a valid build.")
         return 1
-    v = next(x for x in m["variants"] if x["id"] == vid)
-    if v["fit"] == "too_large" and not _yes("This build will not fit in GPU memory. Continue anyway?"):
+    status = fit(build, limit, raisable)
+    if status == "too_large" and not _yes("This build will not fit in GPU memory. Continue anyway?"):
         return 1
-    if v["fit"] == "needs_raise" and info.is_mac:
+    if status == "needs_raise" and info.is_mac:
         mb = info.suggested_gpu_limit_mb
-        print(f"\nThis build needs ~{v['required_gb']} GB of GPU memory; macOS allows {info.gpu_limit_gb} GB "
-              f"by default. Raising the limit to {mb} MB leaves "
-              f"{info.ram_gb - mb / 1024:.1f} GB for macOS and your apps. It resets on restart; "
-              "the app offers to raise it again.")
+        print(f"\nThis build needs ~{build.required_gb} GB of GPU memory; macOS allows {info.gpu_limit_gb} GB "
+              f"by default. Raising the limit to {mb} MB leaves {info.ram_gb - mb / 1024:.1f} GB for macOS and "
+              "your apps. It resets on restart; the app offers to raise it again.")
         if _yes("Raise it now? (asks for your password)", True):
             ok, msg = system.raise_gpu_limit(mb)
             print(f"  {msg}")
+    if build.backend == "mlx" and not mlx_available():
+        print("\nThis is an MLX build. Install MLX support first: pip install 'localcua[mlx]'")
 
-    print(f"\nDownloading {spec.name} {variant.quant} (~{variant.size_gb + spec.mmproj_size_gb:.1f} GB). "
+    print(f"\nDownloading {spec.name} {build.quant} from {build.repo} (~{build.download_gb:.1f} GB). "
           "Ctrl+C pauses; run setup again to resume.\n")
     try:
-        download_model(paths.models, spec, variant, _progress)
+        download_build(paths.models, build, _progress)
     except (KeyboardInterrupt, DownloadCancelled):
         print("\nPaused. Run `localcua setup` again to resume.")
         return 1
-    settings.model_id, settings.variant_id = spec.id, variant.id
+    settings.model_id, settings.variant_id, settings.build = spec.id, build.id, build.to_dict()
     save_settings(paths, settings)
     read_instructions(paths)
-    print(f"\nSaved. Model: {spec.name} {variant.quant}\n")
+    print(f"\nSaved. Model: {spec.name} {build.quant} ({build.backend.upper()})\n")
     if info.is_mac:
         print("macOS permissions: the app that runs localcua (Terminal, iTerm, or the localcua window)")
         print("needs Screen Recording and Accessibility. You can grant them from the Permissions tab.\n")
@@ -314,13 +389,13 @@ def cmd_doctor(args) -> int:
     print(f"localcua {__version__} at {paths.root}\n")
     line(info.is_mac, f"macOS: {info.macos_version or 'not a Mac'} on {info.chip}")
     line(bool(info.llama_server), f"llama-server: {info.llama_server or 'missing (brew install llama.cpp)'}")
-    if settings.model_id and settings.variant_id:
-        spec = get_model(settings.model_id)
-        files = files_for(paths.models, spec, spec.variant(settings.variant_id))
-        line(files.exist(), f"model: {spec.name} {settings.variant_id} ({'downloaded' if files.exist() else 'missing'})")
-        from localcua.models.catalog import required_gb
-
-        need = required_gb(spec, spec.variant(settings.variant_id))
+    if settings.build:
+        build = Build.from_dict(settings.build)
+        spec = get_model(build.model_id)
+        files = build_files(paths.models, build)
+        line(files.exist(), f"model: {spec.name} {build.quant} {build.backend.upper()} "
+                            f"({'downloaded' if files.exist() else 'missing'})")
+        need = build.required_gb
         line(need <= info.gpu_limit_gb,
              f"GPU memory: needs ~{need} GB, limit {info.gpu_limit_gb} GB"
              + ("" if need <= info.gpu_limit_gb else f" (raise with: sudo sysctl iogpu.wired_limit_mb={info.suggested_gpu_limit_mb})"))
@@ -348,7 +423,7 @@ def cmd_app(args) -> int:
     app = create_app(state)
     url = f"http://127.0.0.1:{port}"
     s = state.settings
-    if s.server.autostart and (s.server.external_base_url or (s.model_id and s.variant_id)):
+    if s.server.autostart and (s.server.external_base_url or s.build):
         state.start_server()
     if system.IS_MAC and not args.fake:
         try:
@@ -402,8 +477,17 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("setup", help="pick and download a model in the terminal")
     p.set_defaults(func=cmd_setup)
 
-    p = sub.add_parser("models", help="list models and which builds fit this Mac")
+    p = sub.add_parser("models", help="list every build of each model and whether it fits this Mac")
+    p.add_argument("--all", action="store_true", help="include builds too large for this Mac")
+    p.add_argument("--backend", choices=["gguf", "mlx"])
+    p.add_argument("--model", choices=list(MODELS))
+    p.add_argument("--offline", action="store_true", help="use the cached list only")
     p.set_defaults(func=cmd_models)
+
+    p = sub.add_parser("downloads", help="list downloaded builds; --delete N removes one")
+    p.add_argument("--delete", metavar="N")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_downloads)
 
     p = sub.add_parser("run", help="run one task from the terminal")
     p.add_argument("task")

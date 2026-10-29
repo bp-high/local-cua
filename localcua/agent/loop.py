@@ -277,7 +277,9 @@ class AgentSession:
         self.hints = "\n\n".join(x for x in [format_knowledge(procedures)]
                                  + [f"Skill {sk.name}:\n{sk.body}" for sk in inject] if x)[:3000]
         if not self.messages:
+            spec = MODELS.get(s.model_id or "")
             system = build_system_prompt(
+                agent_name=spec.agent_name if spec else "Holo, a computer-use agent",
                 screen_size=self.computer.screen_size(),
                 tools=self.tools,
                 instructions=self.instructions(),
@@ -312,6 +314,9 @@ class AgentSession:
         if (spec and spec.reasoning_effort_supported and s.agent.thinking
                 and s.agent.reasoning_effort in REASONING_EFFORTS):
             kwargs["reasoning_effort"] = s.agent.reasoning_effort
+        sampling = dict(spec.sampling) if spec else {"temperature": 0.8}
+        if s.agent.temperature is not None:
+            sampling["temperature"] = s.agent.temperature
         retries, squeezed = 0, False
         schemas = [t.schema() for t in self.tools]
         while True:
@@ -319,8 +324,8 @@ class AgentSession:
             try:
                 reply = self.client.chat(
                     self.messages, tools=schemas, tool_choice=self.tool_choice,
-                    temperature=s.agent.temperature, thinking=s.agent.thinking,
-                    template_kwargs=kwargs, stream=s.agent.stream,
+                    temperature=sampling.get("temperature", 0.8), thinking=s.agent.thinking,
+                    template_kwargs=kwargs, sampling=sampling, stream=s.agent.stream,
                     on_reasoning=self._on_reasoning, should_stop=self.stop_event.is_set)
                 self._flush_thinking()
                 return reply

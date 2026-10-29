@@ -106,3 +106,24 @@ def test_unreachable_server_is_model_error():
 
     with pytest.raises(ModelError):
         make_client(handler).chat([{"role": "user", "content": "q"}])
+
+
+def test_mlx_flavor_sends_thinking_flags_at_top_level_and_sampling():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = ModelClient("http://local/v1", "/models/qwen-4bit", transport=httpx.MockTransport(handler),
+                         flavor="mlx")
+    client.chat([{"role": "user", "content": "q"}], stream=False, thinking=True,
+                template_kwargs={"reasoning_effort": "medium"},
+                sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+    body = seen["body"]
+    assert body["enable_thinking"] is True and body["reasoning_effort"] == "medium"
+    assert body["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "medium"}
+    assert body["top_p"] == 0.95 and body["top_k"] == 20 and body["model"] == "/models/qwen-4bit"
+
+    make_client(handler).chat([{"role": "user", "content": "q"}], stream=False)
+    assert "enable_thinking" not in seen["body"]  # llama.cpp reads chat_template_kwargs

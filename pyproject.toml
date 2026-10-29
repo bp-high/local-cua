@@ -22,6 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 window = ["pywebview>=5.0; sys_platform == 'darwin'"]
+# MLX builds (served by mlx-vlm) on Apple Silicon.
+mlx = ["mlx-vlm>=0.7.10; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

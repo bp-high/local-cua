@@ -33,7 +33,9 @@ fi
 
 "$PY" -m venv .venv
 .venv/bin/python -m pip install --upgrade pip >/dev/null
-if [[ "$(uname)" == "Darwin" ]]; then
+if [[ "$(uname)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+  .venv/bin/python -m pip install -e ".[window,mlx]"   # MLX builds need Apple Silicon
+elif [[ "$(uname)" == "Darwin" ]]; then
   .venv/bin/python -m pip install -e ".[window]"
 else
   .venv/bin/python -m pip install -e .

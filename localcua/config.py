@@ -50,7 +50,8 @@ class ServerSettings(BaseModel):
 
 class AgentSettings(BaseModel):
     max_steps: int = 60
-    temperature: float = 0.8
+    # None uses the model's recommended sampling (Holo4: 0.8; Qwen3.8: 1.0, top_p 0.95, top_k 20).
+    temperature: Optional[float] = None
     thinking: bool = True
     # Holo4-27B's chat template supports low / medium / xhigh. H recommends
     # "medium" for agent loops; ignored by the 35B-A3B template.
@@ -109,7 +110,8 @@ class DecisionSettings(BaseModel):
 
 class Settings(BaseModel):
     model_id: Optional[str] = None
-    variant_id: Optional[str] = None
+    variant_id: Optional[str] = None  # the selected build's id
+    build: Optional[dict] = None  # the selected build (catalog.Build), so startup needs no network
     ui_port: int = 8765
     server: ServerSettings = Field(default_factory=ServerSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)

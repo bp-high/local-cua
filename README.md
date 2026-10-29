@@ -5,10 +5,12 @@ A computer-use agent that runs entirely on your Mac, powered by H Company's
 screen, clicks and types with the permissions you grant, and gets better at *your*
 apps and websites the more you use it.
 
-* **Two models, one download.** Pick [Holo4 35B-A3B](https://huggingface.co/Hcompany/Holo4-35B-A3B)
-  (fast MoE, Apache 2.0) or [Holo4 27B](https://huggingface.co/Hcompany/Holo4-27B) (stronger, slower,
-  non-commercial). The app picks the largest build that fits your Mac's memory and serves it with
-  llama.cpp on Metal.
+* **Three models, every build.** [Holo4 35B-A3B](https://huggingface.co/Hcompany/Holo4-35B-A3B)
+  (fast MoE, Apache 2.0), [Holo4 27B](https://huggingface.co/Hcompany/Holo4-27B) (stronger, slower,
+  non-commercial) or its base model [Qwen3.8 27B](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache 2.0).
+  The model picker lists every GGUF and MLX build their publishers offer (official, unsloth Dynamic,
+  bartowski, mradermacher, ggml-org, LM Studio, mlx-community), marks which fit your Mac's memory, and
+  serves GGUF with llama.cpp or MLX with mlx-vlm. Delete any download when you are done with it.
 * **Learns as you go.** Every run is logged per app and site. Successful runs become playbooks and
   facts; your 👍/👎 decide which memories keep being used; your corrections become lessons; and the
   agent recalls what it knows the moment it lands in an app or site.
@@ -29,7 +31,8 @@ localcua app --window         # or just `localcua` to open it in the browser
 
 In the app:
 
-1. **Model** — choose Holo4 35B-A3B or Holo4 27B and a build. Downloads resume if interrupted.
+1. **Model** — choose a model and a build ("Best fit" picks one for your memory). Downloads resume if
+   interrupted, and *Downloaded models* lets you switch between or delete them.
    (`localcua setup` does the same in the terminal.)
 2. **Permissions** — grant *Screen Recording* and *Accessibility* to the app that runs localcua
    (Terminal, iTerm, or the localcua window), then restart it. Optional: *Automation* (lets it read the
@@ -39,26 +42,49 @@ In the app:
 Stop the agent at any time: press **Esc twice**, slam the mouse into the **top-left corner**, or press
 **Stop**.
 
-## Which model on a 24 GB MacBook Pro (M5 Pro)
+## Models and builds
 
-macOS lets the GPU wire about two thirds of unified memory by default (~16 GB on a 24 GB Mac). The app
-can raise that until the next restart (`sysctl iogpu.wired_limit_mb`, it asks for your password),
-leaving ~5 GB for macOS and your apps. The sizes below include the vision encoder and ~1.5 GB of
-runtime overhead at a 32k context:
+| Model | Why pick it | License |
+| --- | --- | --- |
+| **Holo4 35B-A3B** | Fastest: a mixture of experts with 3B active parameters per token. OSWorld 80.8%. Start here. | Apache 2.0 |
+| **Holo4 27B** | H Company's stronger computer-use model (OSWorld 85.2%), several times slower per step. | CC BY-NC 4.0 (non-commercial) |
+| **Qwen3.8 27B** | The base model Holo4 27B was trained from (Qwen reports OSWorld-Verified 84.3%). Same chat template and tool format, so the harness drives it unchanged; not tuned on this harness the way Holo4 is. The most builds to choose from. | Apache 2.0 |
 
-| Model | Build | File | Needs | On a 24 GB Mac |
-| --- | --- | ---: | ---: | --- |
-| Holo4 35B-A3B | IQ3_XXS | 13.6 GB | ~16.0 GB | fits with the default limit |
-| Holo4 35B-A3B | **IQ3_M** | 15.4 GB | ~17.8 GB | **recommended**, after raising the limit |
-| Holo4 35B-A3B | Q4_K_M (official) | 21.3 GB | ~23.7 GB | too large (needs 32 GB+) |
-| Holo4 27B | IQ3_M | 12.6 GB | ~15.0 GB | fits with the default limit |
-| Holo4 27B | **IQ4_XS** | 15.1 GB | ~17.5 GB | **recommended**, after raising the limit |
-| Holo4 27B | Q4_K_M (official) | 16.9 GB | ~19.3 GB | too tight |
+**Every build is listed.** The picker reads each source repo's file list from Hugging Face (cached for
+a day; *Refresh list* re-checks) so new quantizations appear without an update. Filter by format
+(GGUF or MLX), by source, or to builds that fit your Mac. For each build it shows the download size, the
+memory it needs (weights + vision encoder + ~1.5 GB of runtime at a 32k context, ~2 GB for MLX) and a
+badge: *fits*, *raise limit* or *too large*. "Best fit" is the highest-quality build of each format that
+fits with 0.5 GB to spare, at 3 or more bits per weight.
 
-The IQ builds are imatrix quantizations by [mradermacher](https://huggingface.co/mradermacher); the
-Q4_K_M builds and the vision encoders are H Company's own GGUFs. 35B-A3B activates only 3B parameters
-per token, so each step is much faster than on the dense 27B; start there. Holo4 27B is licensed
-CC BY-NC 4.0 (non-commercial use only).
+**Your 24 GB MacBook Pro.** macOS lets the GPU wire about two thirds of unified memory by default
+(~16 GB). The app can raise that until the next restart (`sysctl iogpu.wired_limit_mb`; it asks for your
+password), leaving ~5 GB for macOS and your apps. With today's listings that makes the best fits:
+
+| Model | GGUF (llama.cpp) | MLX (mlx-vlm) |
+| --- | --- | --- |
+| Holo4 35B-A3B | IQ3_XXS, bartowski, 16.5 GB | none (the 4-bit MLX build is 20.4 GB) |
+| Holo4 27B | Q4_K_S, mradermacher imatrix, 16.5 GB | 4bit, 16.1 GB |
+| Qwen3.8 27B | IQ4_XS, bartowski, 16.4 GB (or unsloth UD-Q4_K_S, 16.3 GB) | 4bit or mxfp4, 16.1 / 15.2 GB |
+
+Without raising the limit, smaller builds still fit: for example unsloth's UD-Q3_K_XL for Qwen3.8 27B
+(14.1 GB) or mradermacher's IQ3_M for Holo4 27B (13.5 GB). The official H Company Q4_K_M of Holo4
+35B-A3B (21.3 GB) needs a 32 GB Mac or more.
+
+**GGUF or MLX?** On M5 chips the GPU has Neural Accelerators that MLX uses for matrix multiplication
+(llama.cpp's Metal backend reportedly does not yet), which mostly speeds up *prompt processing*. Apple
+measured 3.3–4× faster time-to-first-token than on M4 with MLX, and Ollama reported prefill going from
+1,154 to 1,810 tokens/s for Qwen3.5-35B-A3B on an M5 when it switched from llama.cpp to MLX (its own
+numbers, on a different model). A
+computer-use agent is prefill-heavy: every step feeds a new ~1,000–1,500-token screenshot, so MLX is
+likely the faster choice on your M5 Pro. Neither runtime has been benchmarked on this harness yet, so
+treat it as an experiment: download one build of each and compare steps per minute. MLX needs mlx-vlm
+(`pip install 'localcua[mlx]'`, or *Install MLX support* on the Model tab); the app starts it bound to
+127.0.0.1, since mlx-vlm otherwise listens on every network interface.
+
+**Deleting.** *Downloaded models* on the Model tab (or `localcua downloads --delete N`) removes a build's
+files and its vision encoder, unless another downloaded build still uses it, and shows the space freed.
+Paused downloads appear there too, ready to resume or discard.
 
 ## How the agent works
 
@@ -203,14 +229,15 @@ agent. Screenshots are not saved to disk unless you turn that on.
 localcua [app]          open the app (--window: native window that hides while the agent works;
                         --fake: simulated screen to try the UI anywhere)
 localcua setup          choose and download a model in the terminal
-localcua models         which builds fit this Mac
+localcua models         every build of each model and whether it fits (--all, --backend mlx, --model ...)
+localcua downloads      downloaded builds and disk use (--delete N removes one)
 localcua run "task"     run one task in the terminal (--yes auto-approves, --thinking shows reasoning)
-localcua server         run llama-server in the foreground
+localcua server         run the model server (llama-server or mlx-vlm) in the foreground
 localcua doctor         check llama.cpp, model files, memory limit and macOS permissions
 ```
 
 Files: `~/.localcua/` holds `settings.json`, `instructions.md`, `skills/`, `memory.db`, `models/`
-and `logs/llama-server.log`. Set `LOCALCUA_HOME` to move it. To use LM Studio, vLLM or a server on
+and `logs/model-server.log`. Set `LOCALCUA_HOME` to move it. To use LM Studio, vLLM or a server on
 another machine instead of llama.cpp, set *External server base URL* in Settings.
 
 ## Development

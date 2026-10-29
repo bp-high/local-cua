@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -12,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 
-from localcua.models.catalog import ModelSpec, Variant
+from localcua.models.catalog import Build
 
 CHUNK = 1024 * 1024
 ProgressCb = Callable[[str, int, int], None]  # (label, bytes_done, bytes_total)
@@ -131,34 +132,152 @@ def download_file(
             client.close()
 
 
+# -- builds: what to fetch, where it lives, what is on disk --------------------------
+
+REGISTRY = "downloads.json"
+
+
 @dataclass
-class ModelFiles:
-    model: Path
-    mmproj: Path
+class BuildFiles:
+    weights: list[Path]  # gguf shards, or every file of an MLX model folder
+    mmproj: Optional[Path]  # gguf vision encoder
+    primary: Path  # what the server loads: first gguf shard, or the MLX folder
+
+    def all(self) -> list[Path]:
+        return self.weights + ([self.mmproj] if self.mmproj else [])
 
     def exist(self) -> bool:
-        return self.model.exists() and self.mmproj.exists()
+        return all(p.exists() for p in self.all())
 
 
-def files_for(models_dir: Path, model: ModelSpec, variant: Variant) -> ModelFiles:
-    return ModelFiles(
-        model=local_path(models_dir, variant.repo, variant.filename),
-        mmproj=local_path(models_dir, model.mmproj_repo, model.mmproj_file),
-    )
+def build_files(models_dir: Path, build: Build) -> BuildFiles:
+    weights = [local_path(models_dir, build.repo, f["path"]) for f in build.files]
+    mmproj = (local_path(models_dir, build.mmproj_repo, build.mmproj_file)
+              if build.backend == "gguf" and build.mmproj_file else None)
+    if build.backend == "mlx":
+        primary = local_path(models_dir, build.repo, build.subdir) if build.subdir \
+            else models_dir / build.repo.replace("/", "__")
+    else:
+        primary = weights[0]
+    return BuildFiles(weights=weights, mmproj=mmproj, primary=primary)
 
 
-def download_model(
+def _registry_path(models_dir: Path) -> Path:
+    return models_dir / REGISTRY
+
+
+def read_registry(models_dir: Path) -> dict[str, dict]:
+    path = _registry_path(models_dir)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_registry(models_dir: Path, reg: dict) -> None:
+    models_dir.mkdir(parents=True, exist_ok=True)
+    tmp = _registry_path(models_dir).with_suffix(".tmp")
+    tmp.write_text(json.dumps(reg, indent=2))
+    tmp.replace(_registry_path(models_dir))
+
+
+_registry_lock = threading.Lock()
+
+
+def _register(models_dir: Path, build: Build, complete: bool) -> None:
+    with _registry_lock:
+        reg = read_registry(models_dir)
+        entry = reg.get(build.id, {})
+        entry.update(build=build.to_dict(), complete=complete,
+                     updated_at=time.time(), started_at=entry.get("started_at", time.time()))
+        reg[build.id] = entry
+        _write_registry(models_dir, reg)
+
+
+def _on_disk(path: Path) -> int:
+    part = path.with_name(path.name + ".part")
+    return (path.stat().st_size if path.exists() else 0) + (part.stat().st_size if part.exists() else 0)
+
+
+def list_downloads(models_dir: Path) -> list[dict]:
+    """Every build you have downloaded or started downloading, with its size on disk."""
+    out = []
+    for build_id, entry in read_registry(models_dir).items():
+        build = Build.from_dict(entry["build"])
+        files = build_files(models_dir, build)
+        complete = files.exist()
+        out.append({
+            "build": build.to_dict(),
+            "complete": complete,
+            "partial": not complete and any(_on_disk(p) for p in files.all()),
+            "disk_gb": round(sum(_on_disk(p) for p in files.weights) / 1e9, 2),
+            "updated_at": entry.get("updated_at"),
+        })
+    out.sort(key=lambda d: d["updated_at"] or 0, reverse=True)
+    return out
+
+
+def delete_build(models_dir: Path, build: Build) -> float:
+    """Remove a build's files (and its vision encoder unless another build uses it).
+    Returns the gigabytes freed."""
+    files = build_files(models_dir, build)
+    freed = 0
+    with _registry_lock:
+        reg = read_registry(models_dir)
+        reg.pop(build.id, None)
+        shared = set()
+        for entry in reg.values():
+            other = build_files(models_dir, Build.from_dict(entry["build"]))
+            shared.update(str(p) for p in other.all())
+        targets = list(files.weights)
+        if files.mmproj and str(files.mmproj) not in shared:
+            targets.append(files.mmproj)
+        for p in targets:
+            for q in (p, p.with_name(p.name + ".part")):
+                if q.exists() and str(q) not in shared:
+                    freed += q.stat().st_size
+                    q.unlink()
+        # tidy empty folders up to the models directory
+        for p in targets:
+            parent = p.parent
+            while parent != models_dir and parent.is_dir() and models_dir in parent.parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        _write_registry(models_dir, reg)
+    return round(freed / 1e9, 2)
+
+
+def download_build(
     models_dir: Path,
-    model: ModelSpec,
-    variant: Variant,
+    build: Build,
     progress: Optional[ProgressCb] = None,
     cancel: Optional[threading.Event] = None,
     client: Optional[httpx.Client] = None,
-) -> ModelFiles:
-    files = files_for(models_dir, model, variant)
-    download_file(model.mmproj_repo, model.mmproj_file, files.mmproj,
-                  label="vision encoder", progress=progress, cancel=cancel, client=client)
-    download_file(variant.repo, variant.filename, files.model,
-                  label=f"{model.name} {variant.quant}", progress=progress, cancel=cancel,
-                  client=client)
+) -> BuildFiles:
+    """Download every file of a build (and its vision encoder), resuming partial files.
+    ``progress`` reports bytes across the whole build."""
+    files = build_files(models_dir, build)
+    jobs: list[tuple[str, str, Path, int]] = []
+    if files.mmproj is not None:
+        jobs.append((build.mmproj_repo, build.mmproj_file, files.mmproj, build.mmproj_size))
+    big_last = sorted(zip(build.files, files.weights), key=lambda fp: fp[0]["size"])
+    jobs += [(build.repo, f["path"], p, f["size"]) for f, p in big_last]
+    total = sum(j[3] for j in jobs)
+    _register(models_dir, build, complete=False)
+    done_before = 0
+    label = f"{build.quant} ({build.source})"
+    for i, (repo, name, dest, size) in enumerate(jobs, 1):
+        def report(_label, done, _total, base=done_before):
+            if progress:
+                progress(f"{label}: file {i} of {len(jobs)}", base + done, max(total, base + done))
+        download_file(repo, name, dest, label=label, progress=report, cancel=cancel, client=client)
+        done_before += dest.stat().st_size
+    _register(models_dir, build, complete=True)
+    if progress:
+        progress(label, done_before, done_before)
     return files

@@ -56,15 +56,33 @@
     <!-- SETUP -->
     <section class="view" id="view-setup">
       <header class="topbar"><div><h1>Model</h1>
-        <div class="muted small">Pick one of the two Holo4 models to download. They run fully on this Mac with llama.cpp and Metal.</div></div></header>
+        <div class="muted small">Pick a model and a build to download: GGUF builds run in llama.cpp, MLX builds in mlx-vlm, all on this Mac. Every build each source publishes is listed, with whether it fits your memory.</div></div></header>
       <div class="scroll">
         <div class="card" id="system-card"></div>
-        <div class="grid2" id="model-cards"></div>
         <div class="card hidden" id="download-card">
           <div class="row between"><strong id="dl-title">Downloading</strong><button class="btn ghost small" id="dl-cancel">Pause</button></div>
           <div class="progress"><div id="dl-bar"></div></div>
           <div class="muted small" id="dl-text"></div>
         </div>
+        <div class="card" id="downloads-card">
+          <div class="row between"><h3 style="margin:0">Downloaded models</h3><span class="muted small" id="downloads-total"></span></div>
+          <div id="downloads-list"></div>
+        </div>
+        <div class="card toolbar">
+          <div class="row wrap">
+            <div class="seg" id="flt-backend">
+              <button type="button" data-v="all" class="on">All formats</button>
+              <button type="button" data-v="gguf">GGUF · llama.cpp</button>
+              <button type="button" data-v="mlx">MLX</button>
+            </div>
+            <label class="check" style="margin:0"><input type="checkbox" id="flt-fits" checked> Only builds that fit this Mac</label>
+            <select id="flt-source"><option value="">All sources</option></select>
+            <span class="grow"></span>
+            <span class="muted small" id="hub-status"></span>
+            <button class="btn ghost small" id="hub-refresh" type="button">Refresh list</button>
+          </div>
+        </div>
+        <div id="model-cards" class="model-list"></div>
         <div class="card" id="server-card">
           <div class="row between">
             <div><strong>Model server</strong> <span class="muted small" id="server-detail"></span></div>

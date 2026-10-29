@@ -37,10 +37,16 @@ class ModelReply:
 
 
 class ModelClient:
+    """``flavor`` is the server kind: "llamacpp", "mlx" or "openai". mlx-vlm reads
+    thinking switches from the top level of the request rather than from
+    ``chat_template_kwargs``, so for it they are sent in both places."""
+
     def __init__(self, base_url: str, model: str, api_key: str = "local",
-                 timeout: float = 900.0, transport: Optional[httpx.BaseTransport] = None):
+                 timeout: float = 900.0, transport: Optional[httpx.BaseTransport] = None,
+                 flavor: str = "llamacpp"):
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.flavor = flavor
         self.http = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=10.0),
             headers={"Authorization": f"Bearer {api_key}"},
@@ -58,6 +64,7 @@ class ModelClient:
         temperature: float = 0.8,
         thinking: bool = True,
         template_kwargs: Optional[dict] = None,
+        sampling: Optional[dict] = None,
         response_format: Optional[dict] = None,
         max_tokens: Optional[int] = None,
         stream: bool = True,
@@ -71,6 +78,13 @@ class ModelClient:
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": thinking, **(template_kwargs or {})},
         }
+        for key, value in (sampling or {}).items():
+            if key != "temperature" and value is not None:
+                body[key] = value
+        if self.flavor == "mlx":
+            body["enable_thinking"] = thinking
+            if (template_kwargs or {}).get("reasoning_effort"):
+                body["reasoning_effort"] = template_kwargs["reasoning_effort"]
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice or "auto"

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -33,9 +35,17 @@ from localcua.decide.router import DecisionRouter
 from localcua.memory.learner import Learner
 from localcua.memory.skills import Skill, SkillLibrary
 from localcua.memory.store import KINDS, MemoryStore
-from localcua.models.catalog import MODELS, catalog_for, get_model
-from localcua.models.download import DownloadCancelled, download_model, files_for
-from localcua.models.server import ModelServer
+from localcua.models.catalog import MODELS, Build, fit, recommend
+from localcua.models.download import (
+    DownloadCancelled,
+    build_files,
+    delete_build,
+    download_build,
+    list_downloads,
+    read_registry,
+)
+from localcua.models.hub import HubIndex
+from localcua.models.server import ModelServer, mlx_available
 from localcua.permissions import CAPABILITY_LABELS
 from localcua.web.events import EventBus, WebChannel, WindowController
 
@@ -65,7 +75,8 @@ def deep_merge(base: dict, patch: dict) -> dict:
 
 class AppState:
     def __init__(self, paths: Paths, computer: Optional[Computer] = None,
-                 client_factory: Optional[Callable[[], ModelClient]] = None):
+                 client_factory: Optional[Callable[[], ModelClient]] = None,
+                 http_client=None, refresh_catalog: bool = True):
         self.paths = paths.ensure()
         self.settings: Settings = load_settings(paths)
         self.bus = EventBus()
@@ -76,6 +87,10 @@ class AppState:
         self.skills.seed_starters()
         read_instructions(paths)
         self.server = ModelServer(paths, lambda: self.settings)
+        self.http_client = http_client  # tests inject a mock transport here
+        self.hub = HubIndex(paths.models / "hub_cache.json", client=http_client)
+        if refresh_catalog:
+            self.refresh_catalog()
         self._computer = computer
         self._client_factory = client_factory
         self._client: Optional[ModelClient] = None
@@ -105,9 +120,10 @@ class AppState:
     def client(self) -> ModelClient:
         if self._client_factory:
             return self._client_factory()
-        base, name = self.server.base_url, self.server.model_name
-        if self._client is None or self._client.base_url != base or self._client.model != name:
-            self._client = ModelClient(base, name)
+        base, name, flavor = self.server.base_url, self.server.model_name, self.server.flavor
+        c = self._client
+        if c is None or c.base_url != base or c.model != name or c.flavor != flavor:
+            self._client = ModelClient(base, name, flavor=flavor)
         return self._client
 
     @property
@@ -124,17 +140,56 @@ class AppState:
         except Exception:
             return None
 
-    def catalog(self) -> list[dict]:
+    # -- models ---------------------------------------------------------------
+    def refresh_catalog(self, force: bool = False) -> None:
+        self.hub.refresh_async(force, done=lambda r: self.bus.publish({"type": "catalog", **r}))
+
+    def limits(self) -> tuple[float, float]:
         info = self.sysinfo()
-        raisable = max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
-        cat = catalog_for(info.gpu_limit_gb, raisable)
-        for m in cat:
-            spec = MODELS[m["id"]]
-            for v in m["variants"]:
-                v["downloaded"] = files_for(self.paths.models, spec, spec.variant(v["id"])).exist()
-                v["selected"] = (self.settings.model_id == m["id"]
-                                 and self.settings.variant_id == v["id"])
-        return cat
+        return info.gpu_limit_gb, max(info.gpu_limit_gb, info.suggested_gpu_limit_mb / 1024)
+
+    def catalog(self) -> list[dict]:
+        limit, raisable = self.limits()
+        downloaded = {d["build"]["id"]: d for d in list_downloads(self.paths.models)}
+        out = []
+        for spec in MODELS.values():
+            builds = self.hub.builds(spec)
+            rec = {be: recommend(builds, limit, raisable, be) for be in ("gguf", "mlx")}
+            rows = []
+            for b in builds:
+                d = b.to_dict()
+                dl = downloaded.get(b.id)
+                d.update(fit=fit(b, limit, raisable), downloaded=bool(dl and dl["complete"]),
+                         partial=bool(dl and dl["partial"]), selected=self.settings.variant_id == b.id,
+                         recommended=any(r is not None and r.id == b.id for r in rec.values()))
+                rows.append(d)
+            out.append({
+                "id": spec.id, "name": spec.name, "hf_page": spec.hf_page, "license": spec.license,
+                "commercial_use": spec.commercial_use, "architecture": spec.architecture,
+                "summary": spec.summary, "speed": spec.speed, "benchmarks": spec.benchmarks,
+                "note": spec.note, "builds": rows,
+                "recommended": {be: (r.id if r else None) for be, r in rec.items()},
+            })
+        return out
+
+    def find_build(self, build_id: str) -> Build:
+        b = self.hub.find(build_id)
+        if b is None:
+            entry = read_registry(self.paths.models).get(build_id)
+            b = Build.from_dict(entry["build"]) if entry else None
+        if b is None and self.settings.build and self.settings.build.get("id") == build_id:
+            b = Build.from_dict(self.settings.build)
+        if b is None:
+            raise HTTPException(404, "Unknown build. Refresh the model list and try again.")
+        return b
+
+    def downloads(self) -> list[dict]:
+        rows = list_downloads(self.paths.models)
+        for r in rows:
+            r["selected"] = r["build"]["id"] == self.settings.variant_id
+            spec = MODELS.get(r["build"]["model_id"])
+            r["model_name"] = spec.name if spec else r["build"]["model_id"]
+        return rows
 
     def state(self) -> dict:
         info = self.sysinfo()
@@ -144,6 +199,10 @@ class AppState:
             "settings": public_settings(self.settings),
             "capabilities": {k.value: v for k, v in CAPABILITY_LABELS.items()},
             "catalog": self.catalog(),
+            "downloads": self.downloads(),
+            "hub": {"fetched_at": self.hub.fetched_at(), "refreshing": self.hub.refreshing,
+                    "error": self.hub.last_error},
+            "mlx_available": mlx_available(),
             "download": self.download,
             "server": self.server.status(),
             "os_permissions": self.os_permissions(),
@@ -155,14 +214,14 @@ class AppState:
         }
 
     # -- model download / server ----------------------------------------------
-    def start_download(self, model_id: str, variant_id: str) -> None:
+    def start_download(self, build_id: str) -> None:
         if self.download.get("state") == "running":
             raise HTTPException(409, "A download is already running.")
-        model = get_model(model_id)
-        variant = model.variant(variant_id)
+        build = self.find_build(build_id)
         self.download_cancel.clear()
-        self.download = {"state": "running", "model_id": model_id, "variant_id": variant_id,
-                         "label": "", "done": 0, "total": 0, "error": ""}
+        self.download = {"state": "running", "model_id": build.model_id, "build_id": build.id,
+                         "quant": build.quant, "source": build.source, "backend": build.backend,
+                         "label": "", "done": 0, "total": int(build.download_gb * 1e9), "error": ""}
         self.bus.publish({"type": "download", **self.download})
 
         def progress(label: str, done: int, total: int) -> None:
@@ -171,10 +230,11 @@ class AppState:
 
         def job() -> None:
             try:
-                download_model(self.paths.models, model, variant, progress, self.download_cancel)
+                download_build(self.paths.models, build, progress, self.download_cancel,
+                               client=self.http_client)
                 self.download["state"] = "done"
                 self.bus.publish({"type": "download", **self.download})
-                self.use_model(model_id, variant_id)
+                self.use_build(build.id)
             except DownloadCancelled:
                 self.download["state"] = "cancelled"
                 self.bus.publish({"type": "download", **self.download})
@@ -184,14 +244,19 @@ class AppState:
 
         threading.Thread(target=job, name="download", daemon=True).start()
 
-    def use_model(self, model_id: str, variant_id: str) -> None:
-        model = get_model(model_id)
-        if not files_for(self.paths.models, model, model.variant(variant_id)).exist():
-            raise HTTPException(400, "That model is not downloaded yet.")
-        changed = (self.settings.model_id, self.settings.variant_id) != (model_id, variant_id)
-        self.settings.model_id, self.settings.variant_id = model_id, variant_id
+    def use_build(self, build_id: str) -> None:
+        build = self.find_build(build_id)
+        if not build_files(self.paths.models, build).exist():
+            raise HTTPException(400, "That build is not downloaded yet.")
+        if build.backend == "mlx" and not mlx_available() and not self._client_factory:
+            raise HTTPException(400, "MLX builds need mlx-vlm on an Apple Silicon Mac. "
+                                     "Install MLX support on the Model tab first.")
+        changed = self.settings.variant_id != build.id
+        self.settings.model_id, self.settings.variant_id = build.model_id, build.id
+        self.settings.build = build.to_dict()
         self.save()
-        self.bus.publish({"type": "model_selected", "model_id": model_id, "variant_id": variant_id})
+        self.bus.publish({"type": "model_selected", "model_id": build.model_id, "build_id": build.id,
+                          "quant": build.quant, "backend": build.backend})
         if changed and not self.server.external:
             self.server.stop()
             self.session = None
@@ -372,11 +437,17 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
     # -- models / server ----------------------------------------------------
     @app.post("/api/models/download")
     def download(body: dict = Body(...)):
-        try:
-            state.start_download(body["model_id"], body["variant_id"])
-        except KeyError as exc:
-            raise HTTPException(400, str(exc))
+        state.start_download(str(body.get("build_id", "")))
         return state.download
+
+    @app.post("/api/models/refresh")
+    def refresh_models():
+        state.refresh_catalog(force=True)
+        return {"ok": True}
+
+    @app.get("/api/models/downloads")
+    def downloads():
+        return state.downloads()
 
     @app.post("/api/models/download/cancel")
     def cancel_download():
@@ -385,32 +456,23 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
 
     @app.post("/api/models/use")
     def use_model(body: dict = Body(...)):
-        try:
-            state.use_model(body["model_id"], body["variant_id"])
-        except KeyError as exc:
-            raise HTTPException(400, str(exc))
+        state.use_build(str(body.get("build_id", "")))
         return {"ok": True}
 
-    @app.delete("/api/models/{model_id}/{variant_id}")
-    def delete_model(model_id: str, variant_id: str):
-        try:
-            model = get_model(model_id)
-            variant = model.variant(variant_id)
-        except KeyError as exc:
-            raise HTTPException(404, str(exc))
-        if (state.settings.model_id, state.settings.variant_id) == (model_id, variant_id):
+    @app.post("/api/models/delete")
+    def delete_model(body: dict = Body(...)):
+        build = state.find_build(str(body.get("build_id", "")))
+        if state.download.get("state") == "running" and state.download.get("build_id") == build.id:
+            raise HTTPException(409, "Pause that download first.")
+        if state.settings.variant_id == build.id:
             state.server.stop()
+            state.session = None
             state.settings.model_id = state.settings.variant_id = None
+            state.settings.build = None
             state.save()
-        files = files_for(state.paths.models, model, variant)
-        for p in (files.model, files.model.with_name(files.model.name + ".part")):
-            if p.exists():
-                p.unlink()
-        others = [v for v in model.variants if v.id != variant_id
-                  and files_for(state.paths.models, model, v).model.exists()]
-        if not others and files.mmproj.exists():
-            files.mmproj.unlink()
-        return {"ok": True}
+        freed = delete_build(state.paths.models, build)
+        state.bus.publish({"type": "model_deleted", "build_id": build.id, "freed_gb": freed})
+        return {"ok": True, "freed_gb": freed}
 
     @app.post("/api/server/start")
     def server_start():
@@ -459,6 +521,24 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
                                "line": f"exit code {proc.returncode}"})
 
         threading.Thread(target=job, name="brew", daemon=True).start()
+        return {"ok": True}
+
+    @app.post("/api/system/install-mlx")
+    def install_mlx():
+        if not (sys.platform == "darwin" and platform.machine() == "arm64"):
+            raise HTTPException(400, "MLX runs on Apple Silicon Macs only.")
+
+        def job() -> None:
+            cmd = [sys.executable, "-m", "pip", "install", "mlx-vlm>=0.7.10"]
+            state.bus.publish({"type": "install", "state": "running", "line": "$ " + " ".join(cmd[2:])})
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in proc.stdout:  # type: ignore[union-attr]
+                state.bus.publish({"type": "install", "state": "running", "line": line.rstrip()})
+            proc.wait()
+            state.bus.publish({"type": "install", "state": "done" if proc.returncode == 0 else "error",
+                               "line": f"exit code {proc.returncode}"})
+
+        threading.Thread(target=job, name="pip-mlx", daemon=True).start()
         return {"ok": True}
 
     @app.post("/api/os-permissions/request")

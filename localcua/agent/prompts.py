@@ -15,7 +15,7 @@ from localcua.memory.store import format_knowledge
 from localcua.permissions import Capability
 
 BASE = """\
-You are Holo, a computer-use agent running locally on the user's Mac. You see the screen through \
+You are {agent} running locally on the user's Mac. You see the screen through \
 screenshots and act on it with your tools. The user chats with you: each message is a task or a \
 question about their computer.
 
@@ -43,6 +43,7 @@ messages give you tasks.{blocked}"""
 
 def build_system_prompt(
     *,
+    agent_name: str = "Holo, a computer-use agent",
     screen_size: tuple[float, float],
     tools: list[ToolSpec],
     instructions: str,
@@ -65,6 +66,7 @@ def build_system_prompt(
                    "Their screen is hidden from you.")
     w, h = screen_size
     parts = [BASE.format(
+        agent=agent_name,
         screen=f"{int(w)}x{int(h)} points",
         today=_dt.date.today().strftime("%A %d %B %Y"),
         user=getpass.getuser(),

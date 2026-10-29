@@ -278,3 +278,23 @@ def test_file_tools_are_confined_to_allowed_folders(make_session, tmp_path):
     session.send("write")
     assert (tmp_path / "ok" / "a.txt").read_text() == "hi"
     assert "outside the folders" in client.requests[2]["messages"][-2]["content"]
+
+
+def test_sampling_follows_the_model(make_session):
+    s = Settings()
+    s.model_id = "qwen3.8-27b"
+    session, client, *_ = make_session([call("answer", content="ok")], settings=s)
+    session.send("hi")
+    req = client.requests[0]
+    assert req["temperature"] == 1.0 and req["sampling"]["top_k"] == 20
+    assert req["template_kwargs"] == {"reasoning_effort": "medium"}
+    assert req["messages"][0]["content"].startswith("You are a computer-use agent running locally")
+
+    s = Settings()
+    s.model_id = "holo4-35b-a3b"
+    s.agent.temperature = 0.3  # your override wins
+    session, client, *_ = make_session([call("answer", content="ok")], settings=s)
+    session.send("hi")
+    assert client.requests[0]["temperature"] == 0.3
+    assert client.requests[0]["template_kwargs"] == {}  # the 35B template has no reasoning effort
+    assert client.requests[0]["messages"][0]["content"].startswith("You are Holo, a computer-use agent")

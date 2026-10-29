@@ -96,7 +96,7 @@ function renderServerPill(server) {
   dot.className = `dot ${server.state}`;
   let label = "No model";
   if (st.settings.server.external_base_url) label = "External server";
-  else if (st.settings.model_id) label = `${modelName(st.settings.model_id)} · ${st.settings.variant_id?.toUpperCase()}`;
+  else if (st.settings.build) label = `${modelName(st.settings.model_id)} · ${st.settings.build.quant}${st.settings.build.backend === "mlx" ? " · MLX" : ""}`;
   const suffix = { ready: "", starting: " · loading", error: " · error", stopped: " · stopped" }[server.state] || "";
   $("#server-label").textContent = label + suffix;
   $("#server-detail").textContent = `${server.state}${server.error ? " — " + server.error : ""} · ${server.base_url}`;
@@ -106,7 +106,7 @@ function renderChatBanner() {
   const st = S.state;
   const b = $("#chat-banner");
   let msg = "";
-  if (!st.settings.model_id && !st.settings.server.external_base_url) msg = "No model yet. Open the Model tab to download Holo4 35B-A3B or Holo4 27B.";
+  if (!st.settings.build && !st.settings.server.external_base_url) msg = "No model yet. Open the Model tab to download Holo4 35B-A3B, Holo4 27B or Qwen3.8 27B.";
   else if (st.os_permissions && !(st.os_permissions.screen && st.os_permissions.accessibility))
     msg = "macOS permissions missing. Open the Permissions tab to grant Screen Recording and Accessibility.";
   else if (st.simulated_screen) msg = "Simulated screen: this is not a Mac (or --fake is on), so actions are not performed for real.";
@@ -115,6 +115,22 @@ function renderChatBanner() {
 }
 
 /* ---------------- setup / model ---------------- */
+const FLT = (() => {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("localcua.filters") || "{}"); } catch (_) { /* storage blocked */ }
+  return { backend: saved.backend || "all", fits: saved.fits !== false, source: saved.source || "" };
+})();
+function saveFilters() { try { localStorage.setItem("localcua.filters", JSON.stringify(FLT)); } catch (_) { /* ignore */ } }
+
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
 function renderSetup() {
   const st = S.state;
   const sys = st.system;
@@ -129,13 +145,17 @@ function renderSetup() {
       el("div", {}, el("span", { class: "muted small", text: "GPU may use" }),
         el("b", { text: `${sys.gpu_limit_gb} GB` }),
         el("span", { class: "muted small", text: sys.gpu_limit_raised ? "raised" : "macOS default" })),
-      el("div", {}, el("span", { class: "muted small", text: "llama.cpp" }),
-        el("b", { text: sys.llama_server ? "installed" : "missing" }),
-        el("span", { class: "muted small", text: sys.llama_server || "" }))),
+      el("div", {}, el("span", { class: "muted small", text: "llama.cpp (GGUF)" }),
+        el("b", { text: sys.llama_server ? "installed" : "missing" })),
+      el("div", {}, el("span", { class: "muted small", text: "mlx-vlm (MLX)" }),
+        el("b", { text: st.mlx_available ? "installed" : sys.apple_silicon ? "missing" : "needs Apple Silicon" }))),
   );
   const actions = el("div", { class: "row wrap", style: "margin-top:12px" });
   if (!sys.llama_server && sys.is_mac) {
-    actions.append(el("button", { class: "btn primary small", onclick: installLlama }, "Install llama.cpp (Homebrew)"));
+    actions.append(el("button", { class: "btn primary small", onclick: () => install("/api/system/install-llama") }, "Install llama.cpp (Homebrew)"));
+  }
+  if (sys.apple_silicon && !st.mlx_available) {
+    actions.append(el("button", { class: "btn small", onclick: () => install("/api/system/install-mlx") }, "Install MLX support (mlx-vlm)"));
   }
   if (sys.is_mac && sys.suggested_gpu_limit_mb / 1024 > sys.gpu_limit_gb + 0.5) {
     actions.append(el("button", {
@@ -148,80 +168,125 @@ function renderSetup() {
   if (actions.children.length) sc.append(actions);
   sc.append(el("pre", { class: "log hidden", id: "install-log" }));
 
-  const cards = $("#model-cards");
-  cards.replaceChildren(...st.catalog.map(renderModelCard));
+  // filters
+  $$("#flt-backend button").forEach((b) => b.classList.toggle("on", b.dataset.v === FLT.backend));
+  $("#flt-fits").checked = FLT.fits;
+  const sources = [...new Set(st.catalog.flatMap((m) => m.builds.map((b) => b.source)))].sort();
+  const sel = $("#flt-source");
+  sel.replaceChildren(el("option", { value: "" }, "All sources"), ...sources.map((x) => el("option", { value: x, selected: x === FLT.source }, x)));
+  $("#hub-status").textContent = st.hub.refreshing ? "Checking Hugging Face…"
+    : `Build list updated ${ago(st.hub.fetched_at)}${st.hub.error ? " (some repos unreachable)" : ""}`;
 
-  const dl = st.download || {};
-  showDownload(dl);
+  $("#model-cards").replaceChildren(...st.catalog.map(renderModelCard));
+  renderDownloads();
+  showDownload(st.download || {});
 }
+
+async function install(path) {
+  try { await api(path, "POST"); $("#install-log").classList.remove("hidden"); }
+  catch (e) { toast(e.message, 6000); }
+}
+
+$$("#flt-backend button").forEach((b) => b.addEventListener("click", () => { FLT.backend = b.dataset.v; saveFilters(); renderSetup(); }));
+$("#flt-fits").addEventListener("change", (e) => { FLT.fits = e.target.checked; saveFilters(); renderSetup(); });
+$("#flt-source").addEventListener("change", (e) => { FLT.source = e.target.value; saveFilters(); renderSetup(); });
+$("#hub-refresh").addEventListener("click", async () => { await api("/api/models/refresh", "POST"); toast("Checking Hugging Face for new builds…"); setTimeout(refreshState, 400); });
 
 function fitBadge(fit) {
   if (fit === "fits") return el("span", { class: "badge ok", text: "fits" });
-  if (fit === "needs_raise") return el("span", { class: "badge warn", text: "raise GPU limit" });
+  if (fit === "needs_raise") return el("span", { class: "badge warn", title: "Fits after letting the GPU use more memory (button above)", text: "raise limit" });
   return el("span", { class: "badge bad", text: "too large" });
+}
+
+async function useBuild(b) {
+  try { await api("/api/models/use", "POST", { build_id: b.id }); refreshState(); } catch (e) { toast(e.message, 6000); }
+}
+
+async function downloadBuild(b) {
+  if (b.fit === "too_large" && !confirm("This build is larger than the GPU memory available. It will likely fail to load or be very slow. Download anyway?")) return;
+  if (b.backend === "mlx" && !S.state.mlx_available && !confirm("MLX builds need mlx-vlm (Install MLX support, above). Download now anyway?")) return;
+  try { await api("/api/models/download", "POST", { build_id: b.id }); refreshState(); } catch (e) { toast(e.message, 6000); }
+}
+
+async function deleteBuild(b, gb) {
+  if (!confirm(`Delete ${b.quant} (${b.source}) from disk${gb ? `, ${gb} GB` : ""}?`)) return;
+  try { const r = await api("/api/models/delete", "POST", { build_id: b.id }); toast(`Deleted. Freed ${r.freed_gb} GB.`); refreshState(); }
+  catch (e) { toast(e.message, 6000); }
+}
+
+function buildActions(b) {
+  const busy = S.state.download?.state === "running";
+  const box = el("div", { class: "row end" });
+  if (b.selected) box.append(el("span", { class: "badge ok", text: "in use" }));
+  else if (b.downloaded) box.append(el("button", { class: "btn small primary", onclick: () => useBuild(b) }, "Use"));
+  else box.append(el("button", { class: "btn small", disabled: busy, onclick: () => downloadBuild(b) }, b.partial ? "Resume" : "Download"));
+  if (b.downloaded || b.partial) box.append(el("button", { class: "icon-btn", title: "Delete from disk", onclick: () => deleteBuild(b) }, "Delete"));
+  return box;
 }
 
 function renderModelCard(m) {
   const st = S.state;
-  const isSelected = st.settings.model_id === m.id;
-  let chosen = (m.variants.find((v) => v.selected) || m.variants.find((v) => v.recommended) || m.variants[0]).id;
-  const list = el("div", { class: "variants" });
-  const btn = el("button", { class: "btn primary" });
-  const del = el("button", { class: "btn danger ghost small" }, "Delete download");
-
-  function sync() {
-    const v = m.variants.find((x) => x.id === chosen);
-    btn.textContent = v.selected ? "In use" : v.downloaded ? "Use this model" : `Download ${v.quant} (${(v.size_gb + m.mmproj_size_gb).toFixed(1)} GB)`;
-    btn.disabled = v.selected || (st.download?.state === "running");
-    del.classList.toggle("hidden", !v.downloaded);
-    $$("input[type=radio]", list).forEach((r) => { r.checked = r.value === chosen; });
-  }
-  for (const v of m.variants) {
-    const row = el("label", { class: `variant${v.fit === "too_large" ? " disabled" : ""}` },
-      el("input", { type: "radio", name: `v-${m.id}`, value: v.id, onchange: () => { chosen = v.id; sync(); } }),
-      el("b", { text: v.quant }),
-      el("span", { text: `${v.size_gb.toFixed(1)} GB` }),
-      el("span", { class: "muted small", text: `${v.quality}${v.recommended ? " · recommended" : ""}` }),
-      el("span", { class: "row" }, v.downloaded ? el("span", { class: "badge accent", text: "downloaded" }) : null, fitBadge(v.fit)));
-    list.append(row);
-  }
-  btn.addEventListener("click", async () => {
-    const v = m.variants.find((x) => x.id === chosen);
-    if (v.fit === "too_large" && !confirm("This build is larger than the GPU memory available. It will likely fail to load or be very slow. Continue?")) return;
-    try {
-      if (v.downloaded) await api("/api/models/use", "POST", { model_id: m.id, variant_id: v.id });
-      else await api("/api/models/download", "POST", { model_id: m.id, variant_id: v.id });
-      refreshState();
-    } catch (e) { toast(e.message); }
-  });
-  del.addEventListener("click", async () => {
-    if (!confirm("Delete this downloaded model from disk?")) return;
-    await api(`/api/models/${m.id}/${chosen}`, "DELETE");
-    refreshState();
-  });
-  const card = el("div", { class: `card model${isSelected ? " selected" : ""}` },
+  const rows = m.builds.filter((b) => (FLT.backend === "all" || b.backend === FLT.backend)
+    && (!FLT.fits || b.fit !== "too_large" || b.downloaded || b.selected)
+    && (!FLT.source || b.source === FLT.source));
+  const recs = ["gguf", "mlx"].map((be) => m.builds.find((b) => b.id === m.recommended[be])).filter(Boolean);
+  const table = el("table", {},
+    el("thead", {}, el("tr", {}, ...["Build", "Source", "Format", "Download", "Needs", "", ""].map((h, i) => el("th", { class: i >= 3 && i <= 4 ? "num" : "", text: h })))),
+    el("tbody", {}, ...rows.map((b) => el("tr", { class: b.selected ? "sel" : b.recommended ? "rec" : "" },
+      el("td", {}, el("b", { text: b.quant }), b.quality ? el("span", { class: "muted small", text: ` ${b.quality}` }) : null,
+        b.recommended ? el("span", { class: "badge accent", style: "margin-left:6px", text: "recommended" }) : null),
+      el("td", { class: "small", text: b.source + (b.official ? " (official)" : "") }),
+      el("td", {}, el("span", { class: `backend ${b.backend}`, text: b.backend === "mlx" ? "MLX" : "GGUF" })),
+      el("td", { class: "num", text: `${b.download_gb.toFixed(1)} GB` }),
+      el("td", { class: "num muted", text: `~${b.required_gb.toFixed(1)} GB` }),
+      el("td", {}, fitBadge(b.fit)),
+      el("td", {}, buildActions(b))))));
+  const selected = m.builds.find((b) => b.selected);
+  return el("div", { class: `card model${selected ? " selected" : ""}` },
     el("div", { class: "row between" }, el("h3", { text: m.name, style: "margin:0" }),
       el("span", { class: `badge ${m.commercial_use ? "" : "warn"}`, text: m.license })),
     el("div", { class: "muted small", text: m.architecture }),
     el("p", { text: m.summary }),
+    m.note ? el("p", { class: "muted small", text: m.note }) : null,
     el("div", { class: "bench" }, ...Object.entries(m.benchmarks).map(([k, v]) => el("span", {}, `${k} `, el("b", { text: `${v}%` })))),
-    list,
-    el("div", { class: "row between" }, del, btn));
-  sync();
-  return card;
+    recs.length ? el("div", { class: "recs" }, el("span", { class: "muted", text: "Best fit:" }),
+      ...recs.map((b) => el("button", { class: "btn small ghost", onclick: () => (b.downloaded ? useBuild(b) : downloadBuild(b)) },
+        `${b.backend === "mlx" ? "MLX" : "GGUF"} ${b.quant} · ${b.source} · ${b.download_gb.toFixed(1)} GB`))) : el("p", { class: "muted small", text: "No build fits this Mac's memory." }),
+    el("div", { class: "muted small", text: `${rows.length} of ${m.builds.length} builds shown` }),
+    rows.length ? el("div", { class: "builds" }, table) : null);
+}
+
+function renderDownloads() {
+  const rows = S.state.downloads || [];
+  const total = rows.reduce((a, r) => a + r.disk_gb, 0);
+  $("#downloads-total").textContent = rows.length ? `${total.toFixed(1)} GB on disk` : "";
+  $("#downloads-list").replaceChildren(...(rows.length ? rows.map((r) => {
+    const b = { ...r.build, downloaded: r.complete, partial: r.partial, selected: r.selected };
+    return el("div", { class: "item" },
+      el("div", { class: "grow" },
+        el("div", {}, el("b", { text: `${r.model_name} · ${b.quant}` }), " ",
+          el("span", { class: `backend ${b.backend}`, text: b.backend === "mlx" ? "MLX" : "GGUF" }), " ",
+          r.selected ? el("span", { class: "badge ok", text: "in use" }) : null,
+          !r.complete ? el("span", { class: "badge warn", text: r.partial ? "partial" : "missing files" }) : null),
+        el("div", { class: "meta", text: `${b.source} · ${b.repo} · ${r.disk_gb.toFixed(1)} GB on disk` })),
+      el("div", { class: "row" },
+        r.complete && !r.selected ? el("button", { class: "btn small primary", onclick: () => useBuild(b) }, "Use") : null,
+        !r.complete ? el("button", { class: "btn small", disabled: S.state.download?.state === "running", onclick: () => downloadBuild(b) }, "Resume") : null,
+        el("button", { class: "btn small danger ghost", onclick: () => deleteBuild(b, r.disk_gb.toFixed(1)) }, "Delete")));
+  }) : [el("p", { class: "muted", text: "Nothing downloaded yet. Pick a build below." })]));
 }
 
 function showDownload(dl) {
   const card = $("#download-card");
   if (!dl || dl.state === "idle" || !dl.state) { card.classList.add("hidden"); return; }
   card.classList.remove("hidden");
-  const pct = dl.total ? (100 * dl.done) / dl.total : 0;
+  const pct = dl.total ? Math.min(100, (100 * dl.done) / dl.total) : 0;
   $("#dl-bar").style.width = `${pct.toFixed(1)}%`;
-  const name = `${modelName(dl.model_id)} ${String(dl.variant_id || "").toUpperCase()}`;
-  const titles = { running: `Downloading ${name}`, done: `Downloaded ${name}`, cancelled: `Paused ${name}`, error: `Download failed` };
+  const name = `${modelName(dl.model_id)} ${dl.quant || ""} (${dl.source || ""})`;
+  const titles = { running: `Downloading ${name}`, done: `Downloaded ${name}`, cancelled: `Paused ${name}`, error: "Download failed" };
   $("#dl-title").textContent = titles[dl.state] || dl.state;
   $("#dl-text").textContent = dl.state === "error" ? dl.error
-    : `${dl.label || ""} ${dl.total ? `${fmtGB(dl.done)} / ${fmtGB(dl.total)} GB (${pct.toFixed(1)}%)` : ""}`;
+    : `${dl.label || ""}  ${dl.total ? `${fmtGB(dl.done)} / ${fmtGB(dl.total)} GB (${pct.toFixed(1)}%)` : ""}`;
   $("#dl-cancel").classList.toggle("hidden", dl.state !== "running");
 }
 $("#dl-cancel").addEventListener("click", () => api("/api/models/download/cancel", "POST"));
@@ -235,11 +300,6 @@ $("#server-log-btn").addEventListener("click", async () => {
   pre.classList.remove("hidden");
   pre.scrollTop = pre.scrollHeight;
 });
-
-async function installLlama() {
-  try { await api("/api/system/install-llama", "POST"); $("#install-log").classList.remove("hidden"); }
-  catch (e) { toast(e.message, 6000); }
-}
 
 /* ---------------- permissions ---------------- */
 const OS_PERMS = [
@@ -296,7 +356,7 @@ $("#save-perms").addEventListener("click", async () => {
 const SETTINGS_FIELDS = {
   agent: [
     ["max_steps", "Max steps per task", "number"],
-    ["temperature", "Temperature (H recommends 0.8)", "number", 0.05],
+    ["temperature", "Temperature (blank = the model's recommended)", "optnumber", 0.05],
     ["thinking", "Think before each step (recommended)", "bool"],
     ["reasoning_effort", "Reasoning effort (Holo4 27B only)", ["low", "medium", "xhigh"]],
     ["max_images", "Screenshots kept in context (≤3)", "number"],
@@ -426,7 +486,7 @@ function renderSettings() {
       if (type === "bool") return el("label", { class: "check" }, el("input", { type: "checkbox", id, checked: !!val }), label);
       let input;
       if (Array.isArray(type)) input = el("select", { id }, ...type.map((o) => el("option", { value: o, selected: o === val }, o)));
-      else input = el("input", { id, type: type === "number" ? "number" : "text", step: step || null, value: type === "list" ? (val || []).join(" ") : (val ?? "") });
+      else input = el("input", { id, type: type === "number" || type === "optnumber" ? "number" : "text", step: step || null, value: type === "list" ? (val || []).join(" ") : (val ?? "") });
       return el("label", {}, label, input);
     }));
   }
@@ -441,6 +501,7 @@ $("#save-settings").addEventListener("click", async () => {
       let v;
       if (type === "bool") v = node.checked;
       else if (type === "number") v = Number(node.value);
+      else if (type === "optnumber") v = node.value.trim() === "" ? null : Number(node.value);
       else if (type === "list") v = node.value.split(/\s+/).filter(Boolean);
       else v = node.value;
       patch[section][key] = v;
@@ -805,7 +866,11 @@ function handle(ev) {
       break;
     case "model_selected":
       refreshState();
-      toast(`Using ${modelName(ev.model_id)} ${String(ev.variant_id).toUpperCase()}`);
+      toast(`Using ${modelName(ev.model_id)} ${ev.quant}${ev.backend === "mlx" ? " (MLX)" : ""}`);
+      break;
+    case "model_deleted":
+    case "catalog":
+      refreshState();
       break;
     case "install": {
       const log = $("#install-log");

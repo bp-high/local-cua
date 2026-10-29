@@ -1,5 +1,6 @@
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -12,13 +13,22 @@ from conftest import ScriptedClient, call
 H = {"X-Localcua": "1"}
 
 
+def fake_hf(request: httpx.Request):
+    """Every file on the fake Hugging Face is 64 bytes."""
+    blob = b"x" * 64
+    if request.method == "HEAD":
+        return httpx.Response(200, headers={"content-length": str(len(blob))})
+    return httpx.Response(200, content=blob, headers={"content-length": str(len(blob))})
+
+
 @pytest.fixture
 def app_state(paths):
     scripted = ScriptedClient([
         call("open_app", name="Notes"),
         call("answer", content="Opened Notes."),
     ])
-    state = AppState(paths, computer=FakeComputer(), client_factory=lambda: scripted)
+    state = AppState(paths, computer=FakeComputer(), client_factory=lambda: scripted,
+                     http_client=httpx.Client(transport=httpx.MockTransport(fake_hf)), refresh_catalog=False)
     state.settings.agent.settle_seconds = 0
     state.settings.agent.stream = False
     state.scripted = scripted
@@ -40,7 +50,11 @@ def wait_idle(state, timeout=10):
 
 def test_state(client):
     st = client.get("/api/state").json()
-    assert [m["id"] for m in st["catalog"]] == ["holo4-35b-a3b", "holo4-27b"]
+    assert [m["id"] for m in st["catalog"]] == ["holo4-35b-a3b", "holo4-27b", "qwen3.8-27b"]
+    qwen = st["catalog"][2]
+    assert {b["backend"] for b in qwen["builds"]} == {"gguf", "mlx"}
+    assert all({"fit", "required_gb", "download_gb", "downloaded", "recommended"} <= set(b) for b in qwen["builds"])
+    assert st["downloads"] == [] and "mlx_available" in st
     assert st["settings"]["permissions"]["shell"] == "ask"
     assert st["simulated_screen"] is True
     assert st["skills"] >= 2  # starter skills
@@ -131,7 +145,7 @@ def test_settings_skills_memory_crud(client):
     assert r.status_code == 200
     s = client.get("/api/settings").json()
     assert s["agent"]["max_steps"] == 12 and s["permissions"]["shell"] == "deny"
-    assert s["agent"]["temperature"] == 0.8  # untouched fields survive a partial update
+    assert s["agent"]["temperature"] is None  # untouched fields survive a partial update
     assert client.put("/api/settings", json={"permissions": {"shell": "maybe"}}, headers=H).status_code == 400
 
     body = {"name": "Jira Ticket", "description": "Use when filing a Jira ticket", "apps": "Google Chrome",
@@ -157,10 +171,37 @@ def test_settings_skills_memory_crud(client):
 
 
 def test_chat_without_model_reports_setup_needed(paths):
-    state = AppState(paths, computer=FakeComputer())
+    state = AppState(paths, computer=FakeComputer(), refresh_catalog=False)
     with TestClient(create_app(state), base_url="http://127.0.0.1") as c:
         c.post("/api/chat", json={"text": "hi"}, headers=H)
         wait_idle(state)
         last = state.bus.history()[-1]
         assert last["type"] == "run_finished" and last["status"] == "failed"
         assert "Setup" in last["answer"] or "model" in last["answer"].lower()
+
+
+def test_download_use_and_delete_a_build(client, app_state):
+    st = client.get("/api/state").json()
+    build = next(b for b in st["catalog"][2]["builds"] if b["quant"] == "UD-Q3_K_XL")
+    r = client.post("/api/models/download", json={"build_id": build["id"]}, headers=H)
+    assert r.status_code == 200
+    end = time.time() + 10
+    while time.time() < end and app_state.download.get("state") == "running":
+        time.sleep(0.02)
+    assert app_state.download["state"] == "done", app_state.download
+    # finishing a download selects it
+    assert app_state.settings.variant_id == build["id"] and app_state.settings.build["quant"] == "UD-Q3_K_XL"
+    downloads = client.get("/api/models/downloads").json()
+    assert [d["build"]["id"] for d in downloads] == [build["id"]] and downloads[0]["selected"]
+    row = next(b for b in client.get("/api/state").json()["catalog"][2]["builds"] if b["id"] == build["id"])
+    assert row["downloaded"] and row["selected"]
+    # the in-use build can be deleted; selection is cleared
+    r = client.post("/api/models/delete", json={"build_id": build["id"]}, headers=H)
+    assert r.status_code == 200
+    assert client.get("/api/models/downloads").json() == []
+    assert app_state.settings.build is None and app_state.settings.variant_id is None
+    assert client.post("/api/models/use", json={"build_id": build["id"]}, headers=H).status_code == 400
+
+
+def test_unknown_build_is_404(client):
+    assert client.post("/api/models/download", json={"build_id": "nope:x"}, headers=H).status_code == 404
