@@ -205,3 +205,15 @@ def test_download_use_and_delete_a_build(client, app_state):
 
 def test_unknown_build_is_404(client):
     assert client.post("/api/models/download", json={"build_id": "nope:x"}, headers=H).status_code == 404
+
+
+def test_benchmark_endpoint_records_history(client, app_state):
+    r = client.post("/api/models/bench", json={"steps": 2}, headers=H)
+    assert r.status_code == 200
+    end = time.time() + 10
+    while time.time() < end and app_state.bench.get("state") == "running":
+        time.sleep(0.02)
+    assert app_state.bench["state"] == "done", app_state.bench
+    hist = client.get("/api/models/bench").json()["history"]
+    assert len(hist) == 1 and len(hist[0]["steps"]) == 2 and hist[0]["flavor"] == "llamacpp"
+    assert any(e["type"] == "bench" and e.get("row") for e in app_state.bus.history())

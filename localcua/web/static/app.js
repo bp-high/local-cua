@@ -180,6 +180,7 @@ function renderSetup() {
   $("#model-cards").replaceChildren(...st.catalog.map(renderModelCard));
   renderDownloads();
   showDownload(st.download || {});
+  loadBench();
 }
 
 async function install(path) {
@@ -255,6 +256,42 @@ function renderModelCard(m) {
     el("div", { class: "muted small", text: `${rows.length} of ${m.builds.length} builds shown` }),
     rows.length ? el("div", { class: "builds" }, table) : null);
 }
+
+async function loadBench() {
+  let data;
+  try { data = await api("/api/models/bench"); } catch (_) { return; }
+  S.benchHistory = data.history;
+  renderBench(data.current, data.history);
+}
+
+function renderBench(current, history) {
+  const box = $("#bench");
+  const status = current?.state === "running" ? `Benchmarking ${current.quant || ""}: step ${current.steps_done} of ${current.steps}…`
+    : current?.state === "error" ? `Benchmark failed: ${current.error}` : "";
+  const rows = (history || S.benchHistory || []).slice(0, 12);
+  const best = rows.reduce((b, r) => (r.warm_step_s && (!b || r.warm_step_s < b.warm_step_s) ? r : b), null);
+  box.replaceChildren(...[
+    status ? el("p", { class: "muted small", text: status }) : null,
+    rows.length ? el("div", { class: "builds", style: "margin-top:12px" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["Build", "Format", "First step", "Later steps", "Steps/min", "First token", "Generate", "When"]
+        .map((h, i) => el("th", { class: i >= 2 && i <= 6 ? "num" : "", text: h })))),
+      el("tbody", {}, ...rows.map((r) => el("tr", { class: r === best ? "sel" : "" },
+        el("td", {}, el("b", { text: `${r.model_name} ${r.quant}` }), el("span", { class: "muted small", text: r.source ? ` · ${r.source}` : "" })),
+        el("td", {}, el("span", { class: `backend ${r.backend}`, text: r.backend === "mlx" ? "MLX" : r.backend === "gguf" ? "GGUF" : r.backend })),
+        el("td", { class: "num", text: r.cold_step_s != null ? `${r.cold_step_s} s` : "–" }),
+        el("td", { class: "num", text: r.warm_step_s != null ? `${r.warm_step_s} s` : "–" }),
+        el("td", { class: "num", text: r.steps_per_minute ?? "–" }),
+        el("td", { class: "num", text: r.first_token_s != null ? `${r.first_token_s} s` : "–" }),
+        el("td", { class: "num", text: r.generate_tps ? `${r.generate_tps} tok/s` : "–" }),
+        el("td", { class: "small muted", text: ago(r.when) })))))) : null,
+    rows.length ? el("p", { class: "muted small", text: "Each run times a few real agent steps (system prompt, tools, a fresh full-size screenshot, thinking on). Later steps reuse the prompt cache, as the agent does. The fastest build is highlighted." }) : null,
+  ].filter(Boolean));
+}
+
+$("#bench-btn").addEventListener("click", async () => {
+  try { await api("/api/models/bench", "POST", { steps: 3 }); toast("Benchmark started: about a minute."); }
+  catch (e) { toast(e.message, 6000); }
+});
 
 function renderDownloads() {
   const rows = S.state.downloads || [];
@@ -871,6 +908,13 @@ function handle(ev) {
     case "model_deleted":
     case "catalog":
       refreshState();
+      break;
+    case "bench":
+      if (ev.state === "running") renderBench(ev);
+      else {
+        if (ev.state === "done") toast(`Benchmark: ${ev.result.warm_step_s ?? ev.result.cold_step_s} s per step`);
+        loadBench();
+      }
       break;
     case "install": {
       const log = $("#install-log");

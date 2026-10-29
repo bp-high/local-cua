@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,6 +45,7 @@ from localcua.models.download import (
     list_downloads,
     read_registry,
 )
+from localcua.models.bench import load_history, run_benchmark, save_result
 from localcua.models.hub import HubIndex
 from localcua.models.server import ModelServer, mlx_available
 from localcua.permissions import CAPABILITY_LABELS
@@ -98,6 +100,7 @@ class AppState:
         self.chat_id = uuid.uuid4().hex[:12]
         self.run_thread: Optional[threading.Thread] = None
         self.download: dict = {"state": "idle"}
+        self.bench: dict = {"state": "idle"}
         self.download_cancel = threading.Event()
         self.learner = Learner(self.store, self.client, self.bus.publish)
         self._sysinfo: Optional[system.SystemInfo] = None
@@ -304,9 +307,46 @@ class AppState:
             router=self.new_router(),
         )
 
+    def start_bench(self, steps: int = 3) -> None:
+        if self.running:
+            raise HTTPException(409, "The agent is working. Benchmark when it is idle.")
+        if self.bench.get("state") == "running":
+            raise HTTPException(409, "A benchmark is already running.")
+        build = dict(self.settings.build or {})
+        self.bench = {"state": "running", "steps_done": 0, "steps": steps,
+                      "quant": build.get("quant"), "backend": build.get("backend")}
+        self.bus.publish({"type": "bench", **self.bench})
+
+        def job() -> None:
+            try:
+                if not self.ensure_server():
+                    raise RuntimeError("The model server is not ready. " + (self.server.status().get("error") or ""))
+
+                def on_step(row: dict) -> None:
+                    self.bench["steps_done"] = row["step"]
+                    self.bus.publish({"type": "bench", **self.bench, "row": row})
+
+                result = run_benchmark(self.client(), self.settings.model_id, steps, on_step=on_step)
+                spec = MODELS.get(self.settings.model_id or "")
+                result.update(
+                    when=time.time(), model_id=self.settings.model_id,
+                    model_name=spec.name if spec else (self.settings.server.external_model_name or "external"),
+                    build_id=build.get("id"), quant=build.get("quant") or "external",
+                    backend=build.get("backend") or self.server.flavor, source=build.get("source") or "",
+                    flavor=self.server.flavor, chip=self.sysinfo().chip)
+                save_result(self.paths.root / "bench.json", result)
+                self.bench = {"state": "done", "result": result}
+            except Exception as exc:
+                self.bench = {"state": "error", "error": f"{type(exc).__name__}: {exc}"}
+            self.bus.publish({"type": "bench", **self.bench})
+
+        threading.Thread(target=job, name="bench", daemon=True).start()
+
     def chat(self, text: str) -> None:
         if self.running:
             raise HTTPException(409, "The agent is already working. Stop it or wait.")
+        if self.bench.get("state") == "running":
+            raise HTTPException(409, "A benchmark is running. Try again when it finishes.")
         perms = self.os_permissions()
         if perms is not None and not (perms["screen"] and perms["accessibility"]):
             missing = [n for n, ok in (("Screen Recording", perms["screen"]),
@@ -439,6 +479,15 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
     def download(body: dict = Body(...)):
         state.start_download(str(body.get("build_id", "")))
         return state.download
+
+    @app.post("/api/models/bench")
+    def bench(body: dict = Body(default={})):
+        state.start_bench(max(1, min(int(body.get("steps", 3)), 8)))
+        return state.bench
+
+    @app.get("/api/models/bench")
+    def bench_history():
+        return {"current": state.bench, "history": load_history(state.paths.root / "bench.json")}
 
     @app.post("/api/models/refresh")
     def refresh_models():

@@ -34,6 +34,7 @@ class ModelReply:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = ""
     usage: dict = field(default_factory=dict)
+    timings: dict = field(default_factory=dict)  # server-reported speed (llama.cpp, mlx-vlm)
 
 
 class ModelClient:
@@ -67,6 +68,7 @@ class ModelClient:
         sampling: Optional[dict] = None,
         response_format: Optional[dict] = None,
         max_tokens: Optional[int] = None,
+        extra: Optional[dict] = None,
         stream: bool = True,
         on_reasoning: Optional[Callable[[str], None]] = None,
         on_content: Optional[Callable[[str], None]] = None,
@@ -92,6 +94,7 @@ class ModelClient:
             body["response_format"] = response_format
         if max_tokens:
             body["max_tokens"] = max_tokens
+        body.update(extra or {})
         url = f"{self.base_url}/chat/completions"
         try:
             if stream:
@@ -134,6 +137,7 @@ class ModelClient:
             tool_calls=calls,
             finish_reason=choice.get("finish_reason") or "",
             usage=data.get("usage") or {},
+            timings=data.get("timings") if isinstance(data.get("timings"), dict) else {},
         )
 
     def _stream(self, url, body, on_reasoning, on_content, should_stop) -> ModelReply:
@@ -159,6 +163,8 @@ class ModelClient:
                     raise ModelError(str(chunk["error"]))
                 if chunk.get("usage"):
                     reply.usage = chunk["usage"]
+                if isinstance(chunk.get("timings"), dict):
+                    reply.timings.update({k: v for k, v in chunk["timings"].items() if v is not None})
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
                     piece = delta.get("reasoning_content") or delta.get("reasoning")

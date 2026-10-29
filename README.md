@@ -78,7 +78,10 @@ measured 3.3–4× faster time-to-first-token than on M4 with MLX, and Ollama re
 numbers, on a different model). A
 computer-use agent is prefill-heavy: every step feeds a new ~1,000–1,500-token screenshot, so MLX is
 likely the faster choice on your M5 Pro. Neither runtime has been benchmarked on this harness yet, so
-treat it as an experiment: download one build of each and compare steps per minute. MLX needs mlx-vlm
+measure it: download one build of each (say Qwen3.8 27B UD-Q4_K_S and its MLX 4bit), select each in
+turn and press **Benchmark** on the Model tab (or run `localcua bench`). It times three real agent steps
+(system prompt, tools, a fresh full-size screenshot, thinking on) and keeps a side-by-side table of
+seconds per step, steps per minute, time to first token and generation speed for every build you try. MLX needs mlx-vlm
 (`pip install 'localcua[mlx]'`, or *Install MLX support* on the Model tab); the app starts it bound to
 127.0.0.1, since mlx-vlm otherwise listens on every network interface.
 
@@ -232,6 +235,7 @@ localcua setup          choose and download a model in the terminal
 localcua models         every build of each model and whether it fits (--all, --backend mlx, --model ...)
 localcua downloads      downloaded builds and disk use (--delete N removes one)
 localcua run "task"     run one task in the terminal (--yes auto-approves, --thinking shows reasoning)
+localcua bench          time real agent steps on the selected build, to compare GGUF and MLX
 localcua server         run the model server (llama-server or mlx-vlm) in the foreground
 localcua doctor         check llama.cpp, model files, memory limit and macOS permissions
 ```

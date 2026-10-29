@@ -349,6 +349,56 @@ def cmd_run(args) -> int:
     return 0 if result.status == "answered" else 2
 
 
+def cmd_bench(args) -> int:
+    from localcua.agent.model_client import ModelClient
+    from localcua.models.bench import run_benchmark, save_result
+    from localcua.models.server import ModelServer
+
+    paths = Paths().ensure()
+    settings = load_settings(paths)
+    server = ModelServer(paths, lambda: settings)
+    started = False
+    if not server.healthy():
+        if not settings.build and not server.external:
+            print("No model set up yet. Run: localcua setup")
+            return 1
+        print("Starting the model server...")
+        st = server.start(wait=True)
+        if st["state"] != "ready":
+            print(f"Model server failed: {st['error']}\n{server.tail_log(15)}")
+            return 1
+        started = True
+    build = settings.build or {}
+    print(f"Benchmarking {build.get('quant', server.model_name)} ({server.flavor}) with {args.steps} agent steps...")
+    client = ModelClient(server.base_url, server.model_name, flavor=server.flavor)
+
+    def on_step(r: dict) -> None:
+        print(f"  step {r['step']}: {r['seconds']:6.1f} s  (first token {r['first_token_s']} s, "
+              f"{r['prompt_tokens']} prompt tokens, {r['completion_tokens']} generated"
+              + (f", {r['generate_tps']} tok/s" if r["generate_tps"] else "") + ")")
+
+    try:
+        result = run_benchmark(client, settings.model_id, args.steps, on_step=on_step)
+    finally:
+        if started:
+            server.stop()
+    spec = MODELS.get(settings.model_id or "")
+    result.update(when=time.time(), model_id=settings.model_id, model_name=spec.name if spec else "external",
+                  build_id=build.get("id"), quant=build.get("quant", "external"),
+                  backend=build.get("backend", server.flavor), source=build.get("source", ""),
+                  flavor=server.flavor, chip=system.detect().chip)
+    history = save_result(paths.root / "bench.json", result)
+    print(f"\nFirst step {result['cold_step_s']} s, later steps {result['warm_step_s']} s "
+          f"({result['steps_per_minute']} steps/min)\n")
+    others = [h for h in history[1:] if h.get("warm_step_s")]
+    if others:
+        print("Earlier runs:")
+        for h in others[:8]:
+            print(f"  {h['model_name']:<14} {h['quant']:<12} {str(h['backend']).upper():<5} "
+                  f"later steps {h['warm_step_s']:>6} s  ({h.get('steps_per_minute')} steps/min)")
+    return 0
+
+
 def cmd_server(args) -> int:
     paths = Paths().ensure()
     settings = load_settings(paths)
@@ -501,6 +551,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("server", help="run llama-server in the foreground")
     p.add_argument("action", choices=["start", "status", "stop"], nargs="?", default="start")
     p.set_defaults(func=cmd_server)
+
+    p = sub.add_parser("bench", help="time real agent steps on the selected build (compare GGUF vs MLX)")
+    p.add_argument("--steps", type=int, default=3)
+    p.set_defaults(func=cmd_bench)
 
     p = sub.add_parser("doctor", help="check the setup")
     p.set_defaults(func=cmd_doctor)
