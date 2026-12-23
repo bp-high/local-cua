@@ -49,6 +49,14 @@ Stop the agent at any time: press **Esc twice**, slam the mouse into the **top-l
 | **Holo4 35B-A3B** | Fastest: a mixture of experts with 3B active parameters per token. OSWorld 80.8%. Start here. | Apache 2.0 |
 | **Holo4 27B** | H Company's stronger computer-use model (OSWorld 85.2%), several times slower per step. | CC BY-NC 4.0 (non-commercial) |
 | **Qwen3.8 27B** | The base model Holo4 27B was trained from (Qwen reports OSWorld-Verified 84.3%). Same chat template and tool format, so the harness drives it unchanged; not tuned on this harness the way Holo4 is. The most builds to choose from. | Apache 2.0 |
+| **Inkling 2 Mini** (optional) | Thinking Machines Lab's general multimodal model (26.4B total / 3.4B active, looped; ScreenSpot Pro 76.5%). Not trained for computer use. On a 24 GB M5 Pro, on the same screenshot test, Holo4 35B-A3B was about 3× faster (88 vs 30 tokens/s) and needed no extra prompting to click accurately. | Apache 2.0 |
+
+**Inkling 2 Mini needs Unsloth's llama.cpp build.** Unsloth's GGUFs use its own looped layout, which
+Homebrew's llama.cpp cannot load. localcua looks for `~/models/llama-unsloth/llama.cpp/llama-server`,
+then the server binary set in Settings. Its context also needs much more memory than Holo4's: about
+4.5 GB on top of the weights at 32k, against ~1.5 GB. On a 24 GB Mac the 15.7 GB UD-IQ4_XS doesn't fit
+with screenshots, but UD-IQ3_XXS does once the limit is raised. Model files you already keep in `~/models` or the Hugging Face cache, with the same name
+and size, are hard-linked instead of downloaded again.
 
 **Every build is listed.** The picker reads each source repo's file list from Hugging Face (cached for
 a day; *Refresh list* re-checks) so new quantizations appear without an update. Filter by format
@@ -107,6 +115,55 @@ Tools: `click`, `double_click`, `right_click`, `hover`, `drag`, `type`, `press_k
 `ask_user`, `remember`, `load_skill`, `answer`. Tools for capabilities you deny are never offered to
 the model.
 
+### The agent's own browser (Playwright)
+
+With Playwright installed, the agent also gets its own browser: a separate window with its own
+profile in `~/.localcua/browser`, so it never sees your normal browser's tabs, history or logins.
+Instead of looking for pixels, it reads each page's controls and acts on them by number:
+
+```
+Page: Shop - https://shop.example/
+[1] link "Docs"
+[2] searchbox "Search products" = ""
+[3] combobox "Size" = "42" (options: 41, 42, 43)
+```
+
+`browser_open`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_select`,
+`browser_press`, `browser_back`, `browser_read` and `browser_tabs` each return the updated list.
+For small models like Holo4 and Inkling, that is faster and more reliable than clicking screenshots.
+Three starter skills teach them how to use it: **browser-automation** (loaded whenever the tools
+are there), **web-forms** and **web-research**. A skill can say which tools it needs (`tools:` in
+its header) and is left out when they are not offered.
+
+```bash
+pip install 'localcua[browser]'
+python -m playwright install chromium   # optional: without it, your installed Chrome is used, with its own profile
+```
+
+*Settings → Agent browser* turns it off, picks Chromium, Chrome or Edge, or hides its window
+(headless), so the agent can work on a site while you use the screen. *Permissions → Use the agent's
+own browser* is allowed by default, like screen control. Sign in to sites in that window yourself
+once if a task needs an account. The fast deciders read the frontmost app, so they sit out while the
+agent works in its own browser.
+
+### Word, PowerPoint and Excel (add-on)
+
+With `pip install 'localcua[office]'` (python-docx, python-pptx, openpyxl) the agent writes real
+documents with tools instead of typing into Office on the screen:
+
+| Kind | Tools |
+| --- | --- |
+| Create | `create_word_document` (a Markdown body: headings, lists, tables, images), `create_presentation` (content, section, two-column and table slides, 16:9, optionally on a design deck), `create_spreadsheet` (sheets, formulas, number formats) |
+| Layouts | `describe_template` lists a template's fill points. `fill_document_template`, `fill_presentation_template` and `fill_spreadsheet_template` fill it, checking that text fits. `restyle_presentation` rebuilds a deck on another design |
+| Read | `read_document` returns any .docx, .pptx or .xlsx as Markdown. `read_presentation_text` and `rewrite_presentation_text` edit or translate a deck while keeping its design |
+
+The tools are offered when a task mentions documents (or always: *Settings → Documents*), with the
+**office-documents** starter skill. New files go to `~/Documents/localcua`, which must be inside your
+allowed folders. Saving asks first, following *Write files in allowed folders*. Files are read from
+the documents folder and your allowed folders, by name or by path. Each saved file shows in the chat
+with a *Show in Finder* button. Without a design deck, decks use PowerPoint's plain default theme;
+name a brand deck as the design for its look.
+
 ## Learning
 
 Everything lives in `~/.localcua/memory.db` and is editable on the **Memory** tab.
@@ -117,12 +174,33 @@ Everything lives in `~/.localcua/memory.db` and is editable on the **Memory** ta
 | **Facts** | The agent's `remember` tool, reflection, or you | Same |
 | **Lessons** | Your 👎 correction (stored verbatim), or reflection on mistakes | Same; lessons rank first |
 | **Replays** | The exact steps of a successful run, by control | Fast-forwarding a repeat request (below) |
+| **Site guides** | Scouting a website the first time a task reaches it (below) | Before that task, and on every later visit |
 
 Recall happens twice: in the system prompt at the start of a task (pinned items, keyword search over
 the task, the current app/site), and **on arrival**: when the agent switches to an app or website it
 has memories of, they are added to that step's tool result. A 👍 credits every memory the run used;
 👎 blames them. Memories that keep failing stop being recalled, and a playbook distilled from a run
 you rejected is disabled.
+
+### Scouting a new website
+
+The first time a task reaches a website memory knows nothing about, the agent can scout it before
+doing the task:
+
+1. It reads the site's public `robots.txt` and `sitemap.xml` (no cookies) to learn its sections.
+2. It looks around for up to 12 actions: menus, links, tabs, scrolling, the search box. If Jev or
+   the local decider is in your decider chain, they pick where to look next, so Holo4 is called
+   only when they are unsure, every few fast steps, and to write the rules.
+3. Holo4 writes rules for the site. They are saved as one **site guide** on the Memory tab, along
+   with the sitemap's sections and the pages that were opened.
+4. It goes back to the page the task started on and does the task with the guide in hand.
+
+Scouting is read-only. Clicks on anything that looks like signing in, submitting, buying, posting,
+deleting, downloading or accepting (cookie banners included) are refused. Typing is allowed only in
+search fields, and if a link leaves the site it goes back. Your permission rules still apply on top.
+*Settings → Agent → Scout a website*: **ask** (the default) asks before each scouting run, **auto**
+scouts without asking, **off** never scouts. Delete or edit a site guide on the Memory tab. A
+disabled guide is not written again.
 
 ## Skills and instructions
 
@@ -212,9 +290,14 @@ scores candidate actions (e.g. [CUWM](https://arxiv.org/abs/2602.17365)).
 | See the screen, mouse & keyboard | allow |
 | Open apps and URLs | allow |
 | Run shell commands | ask |
+| Run commands typed into a terminal (pressing Enter there) | ask |
 | Run AppleScript | ask |
 | Read files in allowed folders (`~/Desktop`, `~/Documents`, `~/Downloads`) | allow |
 | Write files in allowed folders | ask |
+
+The agent may always type into a terminal. Pressing Enter there runs the command, so that waits for
+the terminal permission. This covers Terminal, iTerm, Warp and other terminal apps, the terminal panel in VS Code,
+Cursor and similar editors, a line break inside typed text, and ctrl+m / ctrl+j.
 
 *Ask* pauses the agent and shows Allow / Deny in the chat, with a notification. **Supervised mode**
 asks before every action. **Blocked apps** (Keychain Access, Passwords, 1Password, Bitwarden by
@@ -222,7 +305,9 @@ default): while one is frontmost the screenshot is withheld from the model and s
 refused.
 
 Nothing leaves your Mac unless you add Jev to the decider chain or point the app at a remote model
-server. The UI server listens on 127.0.0.1 only, rejects foreign `Host` headers (DNS rebinding), and
+server. Jev also helps with scouting when it is in the chain. Scouting fetches the website's public
+`robots.txt` and `sitemap.xml` itself, without cookies. Turn that off with *When scouting, read the
+site's public sitemap*. The UI server listens on 127.0.0.1 only, rejects foreign `Host` headers (DNS rebinding), and
 requires a custom header on every state-changing request, so web pages you visit cannot drive the
 agent. Screenshots are not saved to disk unless you turn that on.
 

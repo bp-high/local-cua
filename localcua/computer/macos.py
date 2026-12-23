@@ -11,6 +11,7 @@ the localcua window): Screen Recording and Accessibility.
 
 from __future__ import annotations
 
+import ctypes
 import io
 import os
 import re
@@ -21,7 +22,12 @@ import time
 from typing import Callable, Optional
 
 import Quartz  # type: ignore
-from AppKit import NSPasteboard, NSPasteboardTypeString, NSRunningApplication  # type: ignore
+from AppKit import (  # type: ignore
+    NSPasteboard,
+    NSPasteboardTypeString,
+    NSRunningApplication,
+    NSWorkspace,
+)
 from PIL import Image
 
 from localcua.computer.base import AppContext, Screenshot, StopRequested
@@ -60,13 +66,79 @@ SETTINGS_PANES = {
 }
 
 
+# Automation (Apple Events) permission. PyObjC doesn't wrap this call, so go through ctypes.
+class _AEDesc(ctypes.Structure):
+    _fields_ = [("descriptorType", ctypes.c_uint32), ("dataHandle", ctypes.c_void_p)]
+
+
+def _fourcc(code: str) -> int:
+    return int.from_bytes(code.encode(), "big")
+
+
+_AE = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+_AE.AECreateDesc.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(_AEDesc)]
+_AE.AECreateDesc.restype = ctypes.c_int16
+_AE.AEDisposeDesc.argtypes = [ctypes.POINTER(_AEDesc)]
+_AE.AEDisposeDesc.restype = ctypes.c_int16
+_AE.AEDeterminePermissionToAutomateTarget.argtypes = [
+    ctypes.POINTER(_AEDesc), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_ubyte]
+_AE.AEDeterminePermissionToAutomateTarget.restype = ctypes.c_int32
+
+
+def automation_permission(bundle_id: str, ask: bool = False) -> int:
+    """0 if we may script the running app, -1743 denied, -1744 not asked yet, -600 not running.
+
+    With ``ask``, macOS shows its "wants access to control" prompt if it hasn't asked
+    before, and this blocks until the user answers.
+    """
+    raw = bundle_id.encode()
+    target = _AEDesc()
+    if _AE.AECreateDesc(_fourcc("bund"), raw, len(raw), ctypes.byref(target)) != 0:
+        return -1
+    try:  # ask about "get data", the event that reading a URL sends
+        return _AE.AEDeterminePermissionToAutomateTarget(
+            ctypes.byref(target), _fourcc("core"), _fourcc("getd"), int(ask))
+    finally:
+        _AE.AEDisposeDesc(ctypes.byref(target))
+
+
+def _running_browsers() -> dict[str, str]:
+    """Running browsers we can read the URL from, as {name: bundle id}."""
+    found = {}
+    for app in NSWorkspace.sharedWorkspace().runningApplications():
+        name, bundle_id = app.localizedName() or "", app.bundleIdentifier()
+        if bundle_id and (name in CHROMIUM_BROWSERS or name in SAFARI_BROWSERS):
+            found[name] = bundle_id
+    return found
+
+
 def permission_status() -> dict:
     screen = bool(Quartz.CGPreflightScreenCaptureAccess())
     access = bool(AXIsProcessTrusted()) if AXIsProcessTrusted else False
-    return {"screen": screen, "accessibility": access}
+    status = {"screen": screen, "accessibility": access}
+    browsers = _running_browsers()
+    if browsers:  # macOS only answers for a browser that is running
+        status["automation"] = all(automation_permission(b) == 0 for b in browsers.values())
+    return status
 
 
-def request_permission(kind: str) -> None:
+def _request_automation() -> str:
+    browsers = _running_browsers()
+    if not browsers:
+        return "Open Safari or Chrome first, then click Grant again."
+    missing = [name for name, bundle_id in browsers.items()
+               if automation_permission(bundle_id, ask=True) != 0]
+    if not missing:
+        return f"localcua can read the URL in {', '.join(browsers)}."
+    subprocess.Popen(["open", SETTINGS_PANES["automation"]])
+    return (f"In System Settings, open the app running localcua (Terminal, iTerm or "
+            f"Visual Studio Code) and turn on {', '.join(missing)}.")
+
+
+def request_permission(kind: str) -> str:
+    """Ask macOS for a permission and return what the user should do next."""
+    if kind == "automation":
+        return _request_automation()
     if kind == "screen":
         Quartz.CGRequestScreenCaptureAccess()
     elif kind == "accessibility" and AXIsProcessTrustedWithOptions:
@@ -74,6 +146,7 @@ def request_permission(kind: str) -> None:
     pane = SETTINGS_PANES.get(kind)
     if pane:
         subprocess.Popen(["open", pane])
+    return "System Settings opened. Enable the app, then restart localcua."
 
 
 class MacComputer:

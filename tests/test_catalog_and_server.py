@@ -210,3 +210,47 @@ def test_server_flavor_and_model_name_follow_the_build(paths):
     assert server.model_name.endswith("mlx-community__Qwen3.8-27B-mxfp4")
     s.server.external_base_url = "http://localhost:1234/v1"
     assert server.flavor == "openai"
+
+
+# -- Inkling 2 Mini (optional) ------------------------------------------------------
+
+INKLING_TREE = [
+    f("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66), f("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73),
+    f("mmproj-BF16.gguf", 0.64), f("mmproj-F16.gguf", 0.64), f("mmproj-F32.gguf", 1.27),
+    f("dspark-Inkling-2-Mini-Q8_0.gguf", 0.40), f("dspark/dspark-Inkling-2-Mini-BF16.gguf", 0.75),
+    # same tensors in mainline llama.cpp's layout; named so tools do not mix the two up
+    f("Mainline_Support/Inkling-2-Mini-UD-IQ4_XS.gguf_file", 15.73), f("Mainline_Support/README.md", 0.0001),
+]
+
+
+def test_inkling_builds_skip_drafters_and_mainline_copies():
+    from localcua.models.catalog import INKLING_2_MINI
+
+    src = INKLING_2_MINI.sources[0]
+    builds = {b.quant: b for b in builds_from_tree(INKLING_2_MINI, src, INKLING_TREE)}
+    assert set(builds) == {"UD-IQ3_XXS", "UD-IQ4_XS"}
+    assert builds["UD-IQ4_XS"].mmproj_file == "mmproj-F16.gguf"
+    # its looped layers need far more context memory than Holo4: 4.5 GB, not 1.5
+    assert builds["UD-IQ4_XS"].required_gb == round(15.73 + 0.64 + 4.5, 2)
+    assert fit(builds["UD-IQ4_XS"], DEFAULT_LIMIT, RAISED) == "too_large"
+    assert recommend(builds.values(), DEFAULT_LIMIT, RAISED).quant == "UD-IQ3_XXS"
+
+
+def test_inkling_runs_on_unsloths_llama_server_only(tmp_path, monkeypatch):
+    from localcua.models.catalog import INKLING_2_MINI
+    from localcua.models.server import llama_server_for
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    inkling = INKLING_2_MINI.fallback[0]
+    binary, problem = llama_server_for(inkling, "")
+    assert binary is None and "Unsloth's llama.cpp" in problem  # never the Homebrew one
+    configured = tmp_path / "my-build" / "llama-server"
+    configured.parent.mkdir()
+    configured.write_text("")
+    assert llama_server_for(inkling, str(configured)) == (str(configured), "")
+    fork = tmp_path / "models/llama-unsloth/llama.cpp/llama-server"
+    fork.parent.mkdir(parents=True)
+    fork.write_text("")
+    assert llama_server_for(inkling, str(configured)) == (str(fork), "")  # its own build first
+    # other models keep using the configured or PATH llama-server
+    assert llama_server_for(HOLO4_35B.fallback[0], str(configured)) == (str(configured), "")

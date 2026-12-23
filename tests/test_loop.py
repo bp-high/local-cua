@@ -1,11 +1,20 @@
 from localcua.agent.loop import PLACEHOLDER, compact, estimate_tokens, is_observation, trim_images
 from localcua.agent.model_client import ModelError, ModelReply
 from localcua.agent.parsing import ToolCall
+from localcua.agent.terminal import presses_enter, terminal_in_focus
 from localcua.config import Settings
-from localcua.computer.base import StopRequested
+from localcua.computer.base import AppContext, StopRequested
+from localcua.decide.base import Element
 from localcua.permissions import Policy
 
 from conftest import RecordingChannel, call
+
+TERMINAL = AppContext(app="Terminal", bundle_id="com.apple.Terminal")
+VSCODE = AppContext(app="Code", bundle_id="com.microsoft.VSCode")
+
+
+def tool_results(client):
+    return [m["content"] for m in client.requests[-1]["messages"] if m["role"] == "tool"]
 
 
 def obs(i):
@@ -122,6 +131,102 @@ def test_supervised_mode_asks_before_screen_actions(make_session):
     session.send("type hello")
     assert len(channel.approvals) == 1  # wait is never gated
     assert computer.actions[:2] == [("type", "hello"), ("press", "return")]
+
+
+def test_typing_in_a_terminal_is_free_but_enter_needs_approval(make_session):
+    channel = RecordingChannel(approve=False)
+    session, client, computer, _ = make_session([
+        call("type", text="python hello.py", press_enter=True),
+        call("press_keys", keys="enter"),
+        call("answer", content="Left it on the command line."),
+    ], channel=channel)
+    computer.ctx = TERMINAL
+    session.send("run hello.py")
+    assert computer.actions == [("type", "python hello.py")]  # typed, never submitted
+    assert [title for title, _ in channel.approvals] == ["pressing Enter in Terminal (runs the command)"] * 2
+    assert channel.approvals[0][1] == "python hello.py"
+    assert channel.approvals[1][1].startswith("python hello.py\n\n(the last text typed")
+    first, second = tool_results(client)
+    assert first.startswith("Typed the text but did not press Enter. The user declined")
+    assert second.startswith("Did not press enter. The user declined")
+
+
+def test_approved_or_allowed_terminal_enter_runs(make_session):
+    channel = RecordingChannel(approve=True)
+    session, _, computer, _ = make_session([call("type", text="ls", press_enter=True),
+                                            call("answer", content="ok")], channel=channel)
+    computer.ctx = TERMINAL
+    session.send("list")
+    assert computer.actions == [("type", "ls"), ("press", "return")] and len(channel.approvals) == 1
+
+    s = Settings()
+    s.permissions.terminal = Policy.ALLOW
+    channel = RecordingChannel(approve=False)
+    session, _, computer, _ = make_session([call("type", text="ls", press_enter=True),
+                                            call("answer", content="ok")], settings=s, channel=channel)
+    computer.ctx = TERMINAL
+    session.send("list")
+    assert computer.actions == [("type", "ls"), ("press", "return")] and channel.approvals == []
+
+
+def test_denied_terminal_types_but_never_submits(make_session):
+    s = Settings()
+    s.permissions.terminal = Policy.DENY
+    channel = RecordingChannel(approve=True)
+    session, client, computer, _ = make_session([
+        call("type", text="rm -rf build", press_enter=True),
+        call("type", text="echo one\necho two"),  # a line break would run the first line
+        call("press_keys", keys="ctrl+m"),
+        call("answer", content="Left it for you."),
+    ], settings=s, channel=channel)
+    computer.ctx = TERMINAL
+    session.send("clean up")
+    assert computer.actions == [("type", "rm -rf build")]
+    assert channel.approvals == []  # deny never prompts
+    names = [t["function"]["name"] for t in client.requests[0]["tools"]]
+    assert "type" in names and "press_keys" in names  # typing stays available
+    typed, multiline, ctrl_m = tool_results(client)
+    assert typed.startswith("Typed the text but did not press Enter. Not allowed")
+    assert multiline.startswith("Did not type the text: its line breaks would run it.")
+    assert ctrl_m.startswith("Did not press ctrl+m. Not allowed")
+
+
+def test_vscode_terminal_panel_is_gated_but_its_editor_is_not(make_session):
+    channel = RecordingChannel(approve=False)
+    session, _, computer, _ = make_session([call("type", text="print('hi')", press_enter=True),
+                                            call("answer", content="ok")], channel=channel)
+    computer.ctx = VSCODE
+    computer.ax_elements = [Element("1", "AXTextArea", "Editor content", ops=("TYPE_TEXT",), focused=True)]
+    session.send("write code")
+    assert computer.actions == [("type", "print('hi')"), ("press", "return")] and channel.approvals == []
+
+    session, _, computer, _ = make_session([call("type", text="python hello.py", press_enter=True),
+                                            call("answer", content="ok")], channel=channel)
+    computer.ctx = VSCODE
+    computer.ax_elements = [Element("1", "AXTextField", "Terminal 1, Python Run the command: Toggle "
+                                    "Screen Reader Accessibility Mode", ops=("TYPE_TEXT",), focused=True)]
+    session.send("run it")
+    assert computer.actions == [("type", "python hello.py")]
+    assert channel.approvals == [("pressing Enter in the terminal in Code (runs the command)",
+                                  "python hello.py")]
+
+
+def test_terminal_detection_and_enter_keys():
+    term = {"role": "AXTextField", "label": "Terminal 1, zsh"}
+    assert terminal_in_focus(AppContext(app="iTerm2", bundle_id="com.googlecode.iterm2"), None) == "iTerm2"
+    assert terminal_in_focus(AppContext(app="Ghostty"), None) == "Ghostty"
+    assert terminal_in_focus(VSCODE, term) == "the terminal in Code"
+    assert terminal_in_focus(VSCODE, {"role": "AXTextArea", "label": "Editor content"}) is None
+    assert terminal_in_focus(VSCODE, None) == "Code (its terminal may have focus)"  # fail closed
+    pycharm = AppContext(app="PyCharm", bundle_id="com.jetbrains.pycharm")
+    assert terminal_in_focus(pycharm, {"role": "AXTextArea", "label": "Python Console"})
+    assert terminal_in_focus(AppContext(app="Notes", bundle_id="com.apple.Notes"), None) is None
+    assert terminal_in_focus(AppContext(app="Safari"), {"role": "AXTextField", "label": "Search console"}) is None
+    assert terminal_in_focus(AppContext(app="Safari"), {"role": "AXTextArea", "label": "Terminal input"})
+    for keys in ("enter", "return", "Enter", "cmd+enter", "keypad_enter", "ctrl+m", "ctrl+j", "enter enter"):
+        assert presses_enter(keys), keys
+    for keys in ("escape", "tab", "m", "cmd+m", "ctrl+c", "not a key"):
+        assert not presses_enter(keys), keys
 
 
 def test_blocked_app_hides_screen_and_refuses_actions(make_session):
@@ -298,3 +403,21 @@ def test_sampling_follows_the_model(make_session):
     assert client.requests[0]["temperature"] == 0.3
     assert client.requests[0]["template_kwargs"] == {}  # the 35B template has no reasoning effort
     assert client.requests[0]["messages"][0]["content"].startswith("You are Holo, a computer-use agent")
+
+
+def test_inkling_gets_its_coordinate_note_and_a_real_thinking_off(make_session):
+    s = Settings()
+    s.model_id = "inkling-2-mini"
+    s.agent.thinking = False  # its template ignores enable_thinking; effort "none" turns it off
+    session, client, *_ = make_session([call("answer", content="ok")], settings=s)
+    session.send("hi")
+    req = client.requests[0]
+    assert req["template_kwargs"] == {"reasoning_effort": "none"}
+    assert "Never give pixel coordinates" in req["messages"][0]["content"]
+    assert req["sampling"] == {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
+
+    s.model_id = "holo4-35b-a3b"
+    session, client, *_ = make_session([call("answer", content="ok")], settings=s)
+    session.send("hi")
+    assert client.requests[0]["template_kwargs"] == {}
+    assert "Never give pixel coordinates" not in client.requests[0]["messages"][0]["content"]

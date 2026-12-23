@@ -50,12 +50,14 @@ def wait_idle(state, timeout=10):
 
 def test_state(client):
     st = client.get("/api/state").json()
-    assert [m["id"] for m in st["catalog"]] == ["holo4-35b-a3b", "holo4-27b", "qwen3.8-27b"]
+    assert [m["id"] for m in st["catalog"]] == ["holo4-35b-a3b", "holo4-27b", "qwen3.8-27b", "inkling-2-mini"]
     qwen = st["catalog"][2]
     assert {b["backend"] for b in qwen["builds"]} == {"gguf", "mlx"}
     assert all({"fit", "required_gb", "download_gb", "downloaded", "recommended"} <= set(b) for b in qwen["builds"])
     assert st["downloads"] == [] and "mlx_available" in st
     assert st["settings"]["permissions"]["shell"] == "ask"
+    assert st["settings"]["permissions"]["terminal"] == "ask"
+    assert "terminal" in st["capabilities"] and "Enter" in st["capability_help"]["terminal"]
     assert st["simulated_screen"] is True
     assert st["skills"] >= 2  # starter skills
 
@@ -140,6 +142,38 @@ def test_stop_and_new_chat(client, app_state):
     assert r.status_code == 200 and app_state.session is None
 
 
+def test_chats_are_saved_listed_and_deleted(client, app_state, paths):
+    app_state.settings.learning.learn_from_unrated_success = False
+    client.post("/api/chat", json={"text": "open notes"}, headers=H)
+    wait_idle(app_state)
+    first = app_state.chat_id
+    client.post("/api/chat/new", headers=H)
+    app_state.scripted.replies[:] = [call("answer", content="Hi.")]
+    client.post("/api/chat", json={"text": "say hi"}, headers=H)
+    wait_idle(app_state)
+
+    chats = client.get("/api/chats").json()
+    assert [c["title"] for c in chats] == ["say hi", "open notes"]
+    assert chats[1]["id"] == first and chats[1]["messages"] == 1
+    types = [e["type"] for e in client.get(f"/api/chats/{first}").json()["events"]]
+    assert types[0] == "user_message" and "run_finished" in types
+    assert "screenshot" not in types and "chat_reset" not in types
+    assert paths.chats.stat().st_mode & 0o777 == 0o700
+
+    assert client.delete(f"/api/chats/{first}", headers=H).status_code == 200
+    assert [c["title"] for c in client.get("/api/chats").json()] == ["say hi"]
+    assert client.get(f"/api/chats/{first}").status_code == 404
+    assert client.get("/api/chats/not-a-chat-id").status_code == 404
+
+
+def test_chats_not_saved_when_turned_off(client, app_state, paths):
+    app_state.settings.learning.learn_from_unrated_success = False
+    app_state.settings.agent.save_chats = False
+    client.post("/api/chat", json={"text": "open notes"}, headers=H)
+    wait_idle(app_state)
+    assert client.get("/api/chats").json() == [] and not paths.chats.exists()
+
+
 def test_settings_skills_memory_crud(client):
     r = client.put("/api/settings", json={"agent": {"max_steps": 12}, "permissions": {"shell": "deny"}}, headers=H)
     assert r.status_code == 200
@@ -217,3 +251,19 @@ def test_benchmark_endpoint_records_history(client, app_state):
     hist = client.get("/api/models/bench").json()["history"]
     assert len(hist) == 1 and len(hist[0]["steps"]) == 2 and hist[0]["flavor"] == "llamacpp"
     assert any(e["type"] == "bench" and e.get("row") for e in app_state.bus.history())
+
+
+def test_reveal_shows_only_files_in_allowed_folders(client, app_state, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("localcua.web.app.subprocess.run", lambda cmd, **kw: calls.append(cmd))
+    allowed = tmp_path / "Docs"
+    allowed.mkdir()
+    deck = allowed / "deck.pptx"
+    deck.write_bytes(b"x")
+    app_state.settings.permissions.allowed_paths = [str(allowed)]
+    assert client.post("/api/reveal", json={"path": str(deck)}, headers=H).status_code == 200
+    assert client.post("/api/reveal", json={"path": "/etc/hosts"}, headers=H).status_code == 404
+    assert client.post("/api/reveal", json={"path": str(deck)}).status_code == 403  # needs the app's header
+    from localcua import system
+
+    assert calls == ([["open", "-R", str(deck.resolve())]] if system.IS_MAC else [])

@@ -11,6 +11,14 @@ from localcua.memory.skills import SkillLibrary
 from localcua.memory.store import MemoryStore
 
 
+@pytest.fixture(autouse=True)
+def no_local_model_copies(monkeypatch):
+    """Downloads in tests never look for (or link) model files in your real ~/models."""
+    monkeypatch.setattr("localcua.models.download.LOCAL_COPY_DIRS", ())
+    # Scouting never fetches a real website's sitemap in tests.
+    monkeypatch.setattr("localcua.agent.loop.fetch_sitemap", lambda domain, **kw: {})
+
+
 @pytest.fixture
 def paths(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALCUA_HOME", str(tmp_path / "home"))
@@ -82,7 +90,7 @@ class RecordingChannel:
 def make_session(store, skills, tmp_path):
     from localcua.agent.loop import AgentSession
 
-    def factory(replies, settings=None, computer=None, channel=None, instructions=""):
+    def factory(replies, settings=None, computer=None, channel=None, instructions="", browser=None):
         settings = settings or Settings()
         settings.agent.settle_seconds = 0
         settings.agent.stream = False
@@ -91,7 +99,7 @@ def make_session(store, skills, tmp_path):
         channel = channel or RecordingChannel()
         session = AgentSession(settings=lambda: settings, computer=computer, client=client,
                                store=store, skills=skills, instructions=lambda: instructions,
-                               channel=channel, chat_id="test")
+                               channel=channel, chat_id="test", browser=browser)
         return session, client, computer, channel
 
     return factory

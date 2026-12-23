@@ -144,6 +144,7 @@ input[type=checkbox] { width: auto; }
 .run-shot img { width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
 .step { display: grid; grid-template-columns: 26px 1fr; gap: 6px; }
 .step .n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; padding-top: 1px; }
+.step.scout { grid-template-columns: 38px 1fr; }  /* 🔍 plus the scouting step */
 .step .tool { font-weight: 600; }
 .step .res { color: var(--muted); font-size: 12.5px; }
 .thinking { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; max-height: 90px; overflow: hidden; border-left: 2px solid var(--border); padding-left: 8px; margin: 2px 0 2px 32px; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; }

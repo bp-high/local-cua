@@ -140,7 +140,8 @@ class DecisionRouter:
                    "op": decision.op if decision else None,
                    "confidence": round(decision.confidence, 3) if decision else None})
 
-    def propose(self, req: DecisionRequest) -> Optional[FastPlan]:
+    def propose(self, req: DecisionRequest, skip: tuple[str, ...] = ()) -> Optional[FastPlan]:
+        """``skip`` names deciders to leave out, e.g. replay while scouting a website."""
         cfg = self.settings().decisions
         if self.fast_in_row >= max(1, cfg.max_fast_in_row):
             self.fast_in_row = 0
@@ -149,6 +150,8 @@ class DecisionRouter:
         focused = next((e for e in obs.elements if e.focused), None)
         for decider in self.chain():
             name = getattr(decider, "name", "?")
+            if name in skip:
+                continue
             try:
                 d = decider.decide(req)
             except Exception as exc:

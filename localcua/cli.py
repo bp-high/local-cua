@@ -238,7 +238,8 @@ class TerminalChannel:
             args = {k: v for k, v in e["args"].items() if k != "element"}
             el = e["args"].get("element")
             fast = e.get("fast")
-            print(f"  [{e['step']:>2}] {e['tool']}" + (f" '{el}'" if el else "")
+            mark = "scout " if e.get("scout") else ""
+            print(f"  [{mark}{e['step']:>2}] {e['tool']}" + (f" '{el}'" if el else "")
                   + (f" {json.dumps(args, ensure_ascii=False)[:120]}" if args else "")
                   + (f"  [fast: {fast['decider']} {fast['confidence']:.2f}, {fast['latency_ms']} ms]"
                      if fast else ""))
@@ -253,6 +254,14 @@ class TerminalChannel:
             print(f"       (fast path deferred to Holo4: {e['reason']})")
         elif t == "recalled":
             print(f"       memory: {', '.join(e['items'])[:160]}")
+        elif t == "file":
+            print(f"  saved {e['path']}")
+        elif t == "scout_started":
+            print(f"  scouting {e['domain']} first (up to {e['steps']} read-only actions)")
+        elif t == "scout_finished":
+            print(f"  scouted {e['domain']}: {len(e['rules'])} rules saved")
+            for rule in e["rules"]:
+                print(f"     - {rule[:140]}")
         elif t == "learned":
             for it in e.get("items", []):
                 print(f"  learned [{it['kind']}] {it['scope']}: {it['title']}")
@@ -314,10 +323,13 @@ def cmd_run(args) -> int:
 
     router = DecisionRouter(lambda: settings, store, base_url=lambda: client.base_url,
                             model=lambda: client.model, emit=channel.emit)
+    from localcua.browser import browser_for
+
+    browser = browser_for(paths.browser_profile, lambda: settings.browser, channel.emit)
     session = AgentSession(settings=lambda: settings, computer=computer, client=client, store=store,
                            skills=skills, instructions=lambda: effective_instructions(paths),
                            channel=channel, chat_id="cli", screenshot_dir=paths.screenshots,
-                           router=router)
+                           router=router, browser=browser)
     if system.IS_MAC and not args.fake:
         from localcua.computer.macos import EscKillSwitch, permission_status
 
@@ -334,6 +346,9 @@ def cmd_run(args) -> int:
         session.stop()
         print("\nStopped.")
         return 130
+    finally:
+        if browser is not None:
+            browser.close()
     fast = f", {result.fast_steps} by fast deciders" if result.fast_steps else ""
     print(f"\n[{result.status}] {result.answer}\n({result.steps} steps{fast})\n")
     learner = Learner(store, lambda: client, channel.emit)

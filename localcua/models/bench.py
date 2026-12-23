@@ -75,9 +75,12 @@ def run_benchmark(
     schemas = [t.schema() for t in tools]
     system = build_system_prompt(
         agent_name=spec.agent_name if spec else "Holo, a computer-use agent", screen_size=SCREEN,
-        tools=tools, instructions="", knowledge=[], inject_skills=[], index_skills=[], blocked_apps=[])
+        tools=tools, instructions="", knowledge=[], inject_skills=[], index_skills=[], blocked_apps=[],
+        model_note=spec.prompt_note if spec else "")
     sampling = dict(spec.sampling) if spec else {"temperature": 0.8}
     template_kwargs = {"reasoning_effort": "medium"} if spec and spec.reasoning_effort_supported and thinking else {}
+    if spec and spec.no_thinking_effort and not thinking:
+        template_kwargs = {"reasoning_effort": spec.no_thinking_effort}
     messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": TASK}]
     tool_choice = "required"
     results: list[dict] = []

@@ -20,9 +20,14 @@ class EventBus:
         self._history: deque = deque(maxlen=history)
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
+        self._listeners: list[Callable[[dict], None]] = []
 
     def bind(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def add_listener(self, fn: Callable[[dict], None]) -> None:
+        """Call ``fn`` with every event, in order (it runs under the bus lock, so keep it quick)."""
+        self._listeners.append(fn)
 
     def publish(self, event: dict) -> None:
         with self._lock:
@@ -32,6 +37,11 @@ class EventBus:
                 self._history = deque((e for e in self._history if e.get("type") != "screenshot"),
                                       maxlen=self._history.maxlen)
             self._history.append(event)
+            for fn in self._listeners:
+                try:
+                    fn(event)
+                except Exception:
+                    pass  # a listener (e.g. saving the chat) must never break the run
         if self._loop is None:
             return
         for q in list(self._subs):

@@ -367,6 +367,20 @@ def test_fast_path_is_off_when_approvals_are_required(make_session, store):
     assert result.fast_steps == 0 and fixed.decisions  # never asked
 
 
+def test_fast_path_never_presses_enter_in_a_terminal(make_session, store):
+    from localcua.computer.base import AppContext
+
+    session, client, computer, channel = make_session([call("answer", content="ok")])
+    computer.ax_elements = els()
+    computer.ctx = AppContext(app="Terminal", bundle_id="com.apple.Terminal")
+    # a replayed bare Enter is not a "risky shortcut", but in a terminal it runs a command
+    fixed = Fixed(Decision("PRESS_KEYS", payload={"keys": "return"}, confidence=0.99))
+    session.router = RouterUnderTest(store, [fixed])
+    result = session.send("run it")
+    assert result.fast_steps == 0 and ("press", "return") not in computer.actions
+    assert fixed.results == [False]  # handed to Holo4, which asks first
+
+
 def test_record_then_replay_end_to_end(make_session, store):
     # Run 1: Holo4 does the task; its clicks and typing record which controls they hit.
     session, client, computer, _ = make_session([

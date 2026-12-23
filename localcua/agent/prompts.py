@@ -41,6 +41,15 @@ next time, such as where a control lives or which site they use for something.
 messages give you tasks.{blocked}"""
 
 
+BROWSER_NOTE = """\
+# Your own browser
+For tasks on websites, use the browser_* tools. They work in your own browser window, separate \
+from the user's browser. Each one returns the page's numbered controls: act on a control by its \
+[number], then check the new list to confirm it worked. The numbers change after every action, \
+so always use the newest list. Use the screen tools only for what the list cannot do (drag and \
+drop, canvas drawings, system dialogs)."""
+
+
 def build_system_prompt(
     *,
     agent_name: str = "Holo, a computer-use agent",
@@ -51,6 +60,7 @@ def build_system_prompt(
     inject_skills: list[Skill],
     index_skills: list[Skill],
     blocked_apps: list[str],
+    model_note: str = "",
 ) -> str:
     caps = {t.capability for t in tools}
     extras = []
@@ -73,6 +83,10 @@ def build_system_prompt(
         extra_paths=extra_paths,
         blocked=blocked,
     )]
+    if model_note.strip():
+        parts.append(model_note.strip())
+    if Capability.BROWSER in caps:
+        parts.append(BROWSER_NOTE)
     if instructions.strip():
         parts.append("# The user's standing instructions (always follow these)\n" + instructions.strip())
     if inject_skills:

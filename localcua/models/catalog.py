@@ -1,11 +1,13 @@
 """The models you can run, and every build of them that exists on Hugging Face.
 
-Three models:
+Four models:
 
 * Holo4 35B-A3B: H Company's fast mixture-of-experts computer-use model.
 * Holo4 27B: H Company's stronger dense computer-use model (non-commercial).
 * Qwen3.8 27B: the open base model Holo4 27B was trained from (Apache 2.0). It
   uses the same chat template as Holo4 27B, so the harness drives it unchanged.
+* Inkling 2 Mini (optional): Thinking Machines Lab's general multimodal model.
+  Unsloth's GGUFs of it need Unsloth's own llama.cpp build (see ``llama_server``).
 
 Each model lists the repos that publish builds of it, in two formats:
 
@@ -68,7 +70,9 @@ class Build:
 
     @property
     def required_gb(self) -> float:
-        return round(self.download_gb + OVERHEAD_GB[self.backend], 2)
+        spec = MODELS.get(self.model_id)
+        overhead = spec.overhead_gb if spec is not None and spec.overhead_gb else OVERHEAD_GB[self.backend]
+        return round(self.download_gb + overhead, 2)
 
     @property
     def bits(self) -> Optional[float]:
@@ -121,6 +125,16 @@ class ModelSpec:
     fallback: tuple[Build, ...] = ()
     agent_name: str = "Holo, a computer-use agent"
     note: str = ""
+    # GGUFs that only a particular llama.cpp build can load: where to look for its
+    # llama-server, and what to tell you when none is there. Empty: any llama-server.
+    llama_server: tuple[str, ...] = ()
+    llama_server_help: str = ""
+    # Sent as reasoning_effort when thinking is off, for templates that think unless told not to.
+    no_thinking_effort: str = ""
+    # GPU memory on top of the weights at a 32k context, when OVERHEAD_GB is far off for this model.
+    overhead_gb: float = 0.0
+    # Appended to the system prompt for models that need the harness spelled out.
+    prompt_note: str = ""
 
 
 def _gguf(model_id: str, repo: str, source: str, path: str, size_gb: float, quant: str,
@@ -250,7 +264,51 @@ QWEN38_27B = ModelSpec(
     note="Base Qwen has not been tuned on this harness the way Holo4 has; expect more misclicks.",
 )
 
-MODELS: dict[str, ModelSpec] = {m.id: m for m in (HOLO4_35B, HOLO4_27B, QWEN38_27B)}
+INK_MM = ("unsloth/Inkling-2-Mini-GGUF", "mmproj-F16.gguf", 0.64)
+UNSLOTH_LLAMA = ("~/models/llama-unsloth/llama.cpp/llama-server",)
+
+INKLING_2_MINI = ModelSpec(
+    id="inkling-2-mini",
+    name="Inkling 2 Mini",
+    hf_page="https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+    license="Apache 2.0",
+    commercial_use=True,
+    architecture="Looped Mixture-of-Experts, 26.4B total / 3.4B active (middle 12 layers run 3 times)",
+    summary="Optional. Thinking Machines Lab's general-purpose model that sees images and calls "
+    "tools. Not trained for computer use the way Holo4 is: on a 24 GB M5 Pro it generated about "
+    "30 tokens/s against Holo4 35B-A3B's 88, and needs much more memory for its context.",
+    speed="medium",
+    benchmarks={"ScreenSpot Pro": 76.5},
+    reasoning_effort_supported=True,  # its template takes low / medium / xhigh as they are
+    # The model card's recommended sampling: temperature 1, no truncation.
+    sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
+    mmproj_repo=INK_MM[0], mmproj_file=INK_MM[1], mmproj_size=int(INK_MM[2] * 1e9),
+    sources=(Source("unsloth/Inkling-2-Mini-GGUF", "gguf", "Unsloth"),),
+    fallback=tuple(
+        _gguf("inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Unsloth", f"Inkling-2-Mini-{q}.gguf", s, q, INK_MM)
+        for q, s in (("UD-IQ3_XXS", 11.66), ("UD-Q3_K_XL", 13.63), ("UD-IQ4_XS", 15.73),
+                     ("UD-Q4_K_M", 16.61), ("UD-Q4_K_XL", 17.63))
+    ),
+    agent_name="a computer-use agent",
+    note="Needs Unsloth's llama.cpp build: these GGUFs use Unsloth's looped layout, which "
+    "Homebrew's llama.cpp cannot load. Expect more misclicks than Holo4.",
+    llama_server=UNSLOTH_LLAMA,
+    llama_server_help=("Inkling 2 Mini needs Unsloth's llama.cpp build. Unpack Unsloth's prebuilt "
+                       "llama.cpp into ~/models/llama-unsloth/llama.cpp/, or set its llama-server "
+                       "as the server binary in Settings."),
+    no_thinking_effort="none",
+    # Measured on a 24 GB M5 Pro with Unsloth's build: 4.4 GB of KV cache and compute buffers
+    # at 32k without images (its looped layers make the buffers large), plus the image encoder's.
+    overhead_gb=4.5,
+    # Without this it sometimes answers in screenshot pixels (3 of 6 clicks in a test); with it,
+    # every click it made landed on its target.
+    prompt_note=("Coordinates: every x and y you give is an integer from 0 to 1000 measured across "
+                 "the screenshot, whatever its pixel size: (0, 0) is the top-left corner and "
+                 "(1000, 1000) the bottom-right. x = 500 is the horizontal middle. Never give pixel "
+                 "coordinates."),
+)
+
+MODELS: dict[str, ModelSpec] = {m.id: m for m in (HOLO4_35B, HOLO4_27B, QWEN38_27B, INKLING_2_MINI)}
 
 
 def get_model(model_id: str) -> ModelSpec:
@@ -262,7 +320,7 @@ def get_model(model_id: str) -> ModelSpec:
 
 # -- reading builds out of a repo's file list -------------------------------------
 
-SKIP_GGUF = re.compile(r"(mmproj|imatrix|(^|[/_.-])mtp[-_.]|(^|/)mtp/|dflash|draft|eagle)", re.I)
+SKIP_GGUF = re.compile(r"(mmproj|imatrix|(^|[/_.-])mtp[-_.]|(^|/)mtp/|dflash|dspark|draft|eagle)", re.I)
 SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
 QUANT = re.compile(r"(UD-)?(IQ\d_[A-Z0-9]+(?:_[A-Z0-9]+)?|Q\d_K(?:_[A-Z0-9]+)?|Q\d_\d|TQ\d_\d|MXFP4(?:_MOE)?|BF16|F16|F32)",
                    re.I)

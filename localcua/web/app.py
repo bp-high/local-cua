@@ -48,7 +48,10 @@ from localcua.models.download import (
 from localcua.models.bench import load_history, run_benchmark, save_result
 from localcua.models.hub import HubIndex
 from localcua.models.server import ModelServer, mlx_available
-from localcua.permissions import CAPABILITY_LABELS
+from localcua.permissions import CAPABILITY_HELP, CAPABILITY_LABELS
+from localcua.browser import browser_for, playwright_available
+from localcua.office import available as office_available
+from localcua.web.chats import ChatStore
 from localcua.web.events import EventBus, WebChannel, WindowController
 
 STATIC = Path(__file__).parent / "static"
@@ -98,12 +101,16 @@ class AppState:
         self._client: Optional[ModelClient] = None
         self.session: Optional[AgentSession] = None
         self.chat_id = uuid.uuid4().hex[:12]
+        self.chats = ChatStore(paths.chats, lambda: self.settings.agent.save_chats)
+        self.bus.add_listener(lambda event: self.chats.record(self.chat_id, event))
         self.run_thread: Optional[threading.Thread] = None
         self.download: dict = {"state": "idle"}
         self.bench: dict = {"state": "idle"}
         self.download_cancel = threading.Event()
         self.learner = Learner(self.store, self.client, self.bus.publish)
         self._sysinfo: Optional[system.SystemInfo] = None
+        # The agent's own Playwright browser; None when Playwright is not installed.
+        self.browser = browser_for(self.paths.browser_profile, lambda: self.settings.browser, self.bus.publish)
 
     # -- helpers ----------------------------------------------------------
     def save(self) -> None:
@@ -201,6 +208,9 @@ class AppState:
             "system": info.to_dict(),
             "settings": public_settings(self.settings),
             "capabilities": {k.value: v for k, v in CAPABILITY_LABELS.items()},
+            "capability_help": {k.value: v for k, v in CAPABILITY_HELP.items()},
+            "browser_available": playwright_available(),
+            "office_available": office_available(),
             "catalog": self.catalog(),
             "downloads": self.downloads(),
             "hub": {"fetched_at": self.hub.fetched_at(), "refreshing": self.hub.refreshing,
@@ -305,6 +315,7 @@ class AppState:
             chat_id=self.chat_id,
             screenshot_dir=self.paths.screenshots,
             router=self.new_router(),
+            browser=self.browser,
         )
 
     def start_bench(self, steps: int = 3) -> None:
@@ -423,6 +434,8 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
         if state.session:
             state.session.stop()
         state.server.stop()
+        if state.browser is not None:
+            state.browser.close()
 
     app = FastAPI(title="localcua", version=__version__, lifespan=lifespan)
     app.state.localcua = state
@@ -590,14 +603,23 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
         threading.Thread(target=job, name="pip-mlx", daemon=True).start()
         return {"ok": True}
 
+    @app.post("/api/reveal")
+    def reveal_file(body: dict = Body(...)):
+        """Show a file the agent made in Finder. Only files inside your allowed folders."""
+        path = state.settings.permissions.resolve_allowed_path(str(body.get("path", "")))
+        if path is None or not path.is_file():
+            raise HTTPException(404, "No such file in your allowed folders.")
+        if system.IS_MAC:
+            subprocess.run(["open", "-R", str(path)], check=False, timeout=10)
+        return {"ok": True}
+
     @app.post("/api/os-permissions/request")
     def request_os_permission(body: dict = Body(...)):
         if not system.IS_MAC:
             raise HTTPException(400, "Only on macOS.")
         from localcua.computer.macos import request_permission
 
-        request_permission(str(body.get("kind", "")))
-        return {"ok": True}
+        return {"ok": True, "message": request_permission(str(body.get("kind", "")))}
 
     # -- settings / instructions / skills ---------------------------------------
     @app.get("/api/settings")
@@ -639,6 +661,7 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
         def as_list(v):
             return [x.strip() for x in v.split(",")] if isinstance(v, str) else list(v or [])
 
+        existing = state.skills.get(name) if name != "_new" else None
         skill = Skill(
             name=str(body.get("name") or name),
             description=str(body.get("description", "")),
@@ -647,6 +670,9 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
             sites=[s for s in as_list(body.get("sites")) if s],
             always=bool(body.get("always", False)),
             enabled=bool(body.get("enabled", True)),
+            # the editor has no field for it: keep the tools a skill needs
+            tools=[t for t in as_list(body["tools"]) if t] if "tools" in body
+            else (existing.tools if existing else []),
         )
         if not skill.description.strip():
             raise HTTPException(400, "A skill needs a description that says when to use it.")
@@ -761,6 +787,23 @@ def create_app(state: Optional[AppState] = None, paths: Optional[Paths] = None) 
         state.chat_id = uuid.uuid4().hex[:12]
         state.bus.publish({"type": "chat_reset", "chat_id": state.chat_id})
         return {"chat_id": state.chat_id}
+
+    @app.get("/api/chats")
+    def list_chats():
+        return state.chats.summaries()
+
+    @app.get("/api/chats/{chat_id}")
+    def get_chat(chat_id: str):
+        events = state.chats.events(chat_id)
+        if events is None:
+            raise HTTPException(404, "No saved chat with that id.")
+        return {"id": chat_id, "events": events}
+
+    @app.delete("/api/chats/{chat_id}")
+    def delete_chat(chat_id: str):
+        if not state.chats.delete(chat_id):
+            raise HTTPException(404, "No saved chat with that id.")
+        return {"ok": True}
 
     @app.post("/api/requests/{request_id}")
     def resolve(request_id: str, body: dict = Body(...)):

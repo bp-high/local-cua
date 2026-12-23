@@ -19,7 +19,7 @@ from typing import Callable, Optional
 import httpx
 
 from localcua.config import Paths, Settings
-from localcua.models.catalog import Build
+from localcua.models.catalog import MODELS, Build
 from localcua.models.download import build_files
 from localcua.system import find_llama_server
 
@@ -61,6 +61,22 @@ def mlx_command(model_dir: Path, port: int, ctx_size: int, supported: set[str],
         if flag in supported and flag not in extra_args:
             cmd += [flag] if value is None else [flag, value]
     return cmd + extra_args
+
+
+def llama_server_for(build: Build, configured: str = "") -> tuple[Optional[str], str]:
+    """The llama-server to run ``build`` with, or None and what to tell you.
+
+    A model whose GGUFs need a particular llama.cpp build looks for that build first,
+    then your configured binary; never the PATH one, which would fail to load them.
+    """
+    spec = MODELS.get(build.model_id)
+    if spec is not None and spec.llama_server:
+        for candidate in (*spec.llama_server, configured):
+            if candidate and Path(candidate).expanduser().is_file():
+                return str(Path(candidate).expanduser()), ""
+        return None, spec.llama_server_help
+    binary = find_llama_server(configured)
+    return binary, "" if binary else "llama-server not found. Install it with: brew install llama.cpp"
 
 
 def supported_flags(binary: str | list[str]) -> set[str]:
@@ -217,10 +233,9 @@ class ModelServer:
                 cmd = mlx_command(files.primary, settings.server.port, settings.server.ctx_size,
                                   supported_flags(MLX_SERVER), settings.server.extra_args)
             else:
-                binary = find_llama_server(settings.server.binary)
+                binary, problem = llama_server_for(build, settings.server.binary)
                 if not binary:
-                    self.state = "error"
-                    self.error = "llama-server not found. Install it with: brew install llama.cpp"
+                    self.state, self.error = "error", problem
                     return self.status()
                 cmd = build_command(binary, files.primary, files.mmproj, settings.server.port,
                                     settings.server.ctx_size, build.model_id, supported_flags(binary),

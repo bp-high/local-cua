@@ -7,7 +7,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,8 @@ class Paths:
         self.models = self.root / "models"
         self.logs = self.root / "logs"
         self.screenshots = self.root / "screenshots"
+        self.chats = self.root / "chats"
+        self.browser_profile = self.root / "browser"  # the agent browser's cookies and logins
 
     def ensure(self) -> "Paths":
         for p in (self.root, self.skills, self.models, self.logs):
@@ -67,9 +69,17 @@ class AgentSettings(BaseModel):
     stream: bool = True
     detect_browser_url: bool = True
     save_screenshots: bool = False
+    # Keep each chat as a file in ~/.localcua/chats (on this Mac only).
+    save_chats: bool = True
     # Hide the localcua window while the agent drives the screen (window mode).
     hide_window_while_running: bool = True
     notify: bool = True
+    # Scout a website the first time a task reaches it: look around read-only, write
+    # rules for the site into memory, then do the task. "ask" asks you first each time.
+    scout_sites: Literal["off", "ask", "auto"] = "ask"
+    scout_steps: int = 12
+    # Read the site's public robots.txt and sitemap.xml first, to know its sections.
+    scout_sitemap: bool = True
 
 
 class LearningSettings(BaseModel):
@@ -108,6 +118,25 @@ class DecisionSettings(BaseModel):
     plugins: dict[str, dict] = Field(default_factory=dict)
 
 
+class BrowserSettings(BaseModel):
+    # The agent's own browser, driven with Playwright (``pip install 'localcua[browser]'``).
+    enabled: bool = True
+    # "chromium": Playwright's Chrome for Testing (`playwright install chromium`), a separate app
+    # from your browsers. "chrome" / "msedge": your installed Chrome or Edge, with its own profile.
+    channel: Literal["chromium", "chrome", "msedge"] = "chromium"
+    # Hidden window: faster, and the agent can work on a site while you use the screen.
+    headless: bool = False
+
+
+class OfficeSettings(BaseModel):
+    # Word, PowerPoint and Excel tools (pip install 'localcua[office]').
+    enabled: bool = True
+    # Where new documents are saved. It must be inside your allowed folders.
+    folder: str = "~/Documents/localcua"
+    # "auto": offer the tools when a task mentions documents; "always": on every task.
+    offer: Literal["auto", "always"] = "auto"
+
+
 class Settings(BaseModel):
     model_id: Optional[str] = None
     variant_id: Optional[str] = None  # the selected build's id
@@ -118,6 +147,8 @@ class Settings(BaseModel):
     learning: LearningSettings = Field(default_factory=LearningSettings)
     permissions: Permissions = Field(default_factory=Permissions)
     decisions: DecisionSettings = Field(default_factory=DecisionSettings)
+    browser: BrowserSettings = Field(default_factory=BrowserSettings)
+    office: OfficeSettings = Field(default_factory=OfficeSettings)
 
 
 _lock = threading.Lock()

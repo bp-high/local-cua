@@ -46,7 +46,7 @@ function toast(msg, ms = 3500) {
   toastTimer = setTimeout(() => t.classList.add("hidden"), ms);
 }
 
-const S = { state: null, run: null, running: false, editingSkill: null };
+const S = { state: null, run: null, running: false, replaying: false, editingSkill: null };
 
 const fmtGB = (b) => (b / 1e9).toFixed(2);
 const TOOL_LABEL = {
@@ -55,6 +55,14 @@ const TOOL_LABEL = {
   open_app: "Open app", open_url: "Open URL", run_shell: "Shell", run_applescript: "AppleScript",
   read_file: "Read file", list_dir: "List folder", write_file: "Write file", ask_user: "Ask you",
   remember: "Remember", load_skill: "Load skill",
+  browser_open: "Browser: open", browser_snapshot: "Browser: look", browser_click: "Browser: click",
+  browser_type: "Browser: type", browser_select: "Browser: choose", browser_press: "Browser: keys",
+  browser_back: "Browser: back", browser_read: "Browser: read", browser_tabs: "Browser: tabs",
+  create_word_document: "Word document", create_presentation: "Deck", create_spreadsheet: "Spreadsheet",
+  fill_document_template: "Fill Word template", fill_presentation_template: "Fill deck template",
+  fill_spreadsheet_template: "Fill Excel template", restyle_presentation: "Restyle deck",
+  read_presentation_text: "Read deck text", rewrite_presentation_text: "Rewrite deck text",
+  read_document: "Read document", describe_template: "Read template",
 };
 
 /* ---------------- navigation ---------------- */
@@ -342,7 +350,7 @@ $("#server-log-btn").addEventListener("click", async () => {
 const OS_PERMS = [
   ["screen", "Screen Recording", "Lets the agent take screenshots."],
   ["accessibility", "Accessibility", "Lets the agent move the mouse and type."],
-  ["automation", "Automation (optional)", "Lets the agent read the current URL from Safari or Chrome, so it learns per website. macOS asks the first time."],
+  ["automation", "Automation (optional)", "Lets the agent read the current URL from Safari or Chrome, so it learns per website. Open the browser, then click Grant."],
   ["input", "Input Monitoring (optional)", "Enables the Esc-Esc kill switch."],
 ];
 
@@ -359,7 +367,7 @@ function renderPermissions() {
       return el("div", { class: "perm-row" },
         el("div", {}, el("b", { text: name }), " ", known ? el("span", { class: `badge ${ok ? "ok" : "bad"}`, text: ok ? "granted" : "missing" }) : null,
           el("div", { class: "muted small", text: help })),
-        el("button", { class: "btn small", onclick: () => api("/api/os-permissions/request", "POST", { kind: key }).then(() => toast("System Settings opened. Enable the app, then restart localcua.", 6000)) },
+        el("button", { class: "btn small", onclick: () => api("/api/os-permissions/request", "POST", { kind: key }).then((r) => { toast(r.message, 6000); refreshState(); }) },
           known && ok ? "Open settings" : "Grant"));
     }));
   }
@@ -372,7 +380,10 @@ function renderPermissions() {
         onclick: (e) => { $$(`button[data-cap=${cap}]`, seg).forEach((b) => b.classList.remove("on")); e.target.classList.add("on"); },
       }, pol[0].toUpperCase() + pol.slice(1)));
     }
-    return el("div", { class: "perm-row" }, el("span", { text: label }), seg);
+    const help = (st.capability_help || {})[cap];
+    return el("div", { class: "perm-row" },
+      el("div", {}, el("span", { text: label }), help ? el("div", { class: "muted small", text: help }) : null),
+      seg);
   }));
   $("#confirm-every").checked = p.confirm_every_action;
   $("#allowed-paths").value = p.allowed_paths.join("\n");
@@ -395,7 +406,7 @@ const SETTINGS_FIELDS = {
     ["max_steps", "Max steps per task", "number"],
     ["temperature", "Temperature (blank = the model's recommended)", "optnumber", 0.05],
     ["thinking", "Think before each step (recommended)", "bool"],
-    ["reasoning_effort", "Reasoning effort (Holo4 27B only)", ["low", "medium", "xhigh"]],
+    ["reasoning_effort", "Reasoning effort (Holo4 27B, Qwen3.8, Inkling)", ["low", "medium", "xhigh"]],
     ["max_images", "Screenshots kept in context (≤3)", "number"],
     ["screenshot_max_width", "Screenshot width sent to the model (px)", "number"],
     ["settle_seconds", "Wait after each action (s)", "number", 0.1],
@@ -405,12 +416,26 @@ const SETTINGS_FIELDS = {
     ["hide_window_while_running", "Hide the localcua window while the agent acts", "bool"],
     ["notify", "Notifications for approvals and questions", "bool"],
     ["save_screenshots", "Save every screenshot to disk", "bool"],
+    ["save_chats", "Save chats on this Mac (~/.localcua/chats)", "bool"],
     ["tool_choice", "tool_choice", ["required", "auto"]],
+    ["scout_sites", "Scout a website (read-only) before the first task on it", ["ask", "auto", "off"]],
+    ["scout_steps", "Actions per scouting run", "number"],
+    ["scout_sitemap", "When scouting, read the site's public sitemap", "bool"],
   ],
   learning: [
     ["enabled", "Learn and recall memory", "bool"],
     ["learn_from_unrated_success", "Learn from runs you have not rated", "bool"],
     ["max_memory_chars", "Memory budget in the prompt (characters)", "number"],
+  ],
+  browser: [
+    ["enabled", "Give the agent its own browser (Playwright)", "bool"],
+    ["channel", "Browser", ["chromium", "chrome", "msedge"]],
+    ["headless", "Hide its window (the agent works on sites while you use the screen)", "bool"],
+  ],
+  office: [
+    ["enabled", "Word, PowerPoint and Excel tools", "bool"],
+    ["folder", "Save new documents in (inside your allowed folders)", "text"],
+    ["offer", "Offer the tools", ["auto", "always"]],
   ],
   server: [
     ["port", "llama-server port", "number"],
@@ -693,13 +718,14 @@ $("#mem-add").addEventListener("click", async () => {
 });
 
 /* ---------------- chat ---------------- */
-const messages = $("#messages");
+let messages = $("#messages");  // swapped while a saved chat is rendered
 const input = $("#input");
 
 function scrollChat() { messages.scrollTop = messages.scrollHeight; }
-function hideEmpty() { const e = $("#chat-empty"); if (e) e.classList.add("hidden"); }
+function hideEmpty() { const e = $("#chat-empty", messages); if (e) e.classList.add("hidden"); }
 
 function setRunning(running) {
+  if (S.replaying) return;
   S.running = running;
   $("#send").classList.toggle("hidden", running);
   $("#stop").classList.toggle("hidden", !running);
@@ -721,7 +747,68 @@ function autosize() { input.style.height = "auto"; input.style.height = `${Math.
 input.addEventListener("input", autosize);
 $("#stop").addEventListener("click", () => api("/api/chat/stop", "POST"));
 $("#new-chat").addEventListener("click", async () => {
+  showLive();
   try { await api("/api/chat/new", "POST"); } catch (e) { toast(e.message); }
+});
+
+/* ---------------- saved chats ---------------- */
+const savedBox = $("#chat-saved");
+
+function showLive() {
+  savedBox.classList.add("hidden");
+  savedBox.replaceChildren();
+  $("#messages").classList.remove("hidden");
+  $("#composer").classList.remove("hidden");
+  $("#saved-chats").textContent = "Saved chats";
+}
+
+function showSaved(...children) {
+  $("#messages").classList.add("hidden");
+  $("#composer").classList.add("hidden");
+  savedBox.replaceChildren(...children);
+  savedBox.classList.remove("hidden");
+  savedBox.scrollTop = 0;
+  $("#saved-chats").textContent = "Back to chat";
+}
+
+async function openChatList() {
+  const chats = await api("/api/chats");
+  if (!chats.length) {
+    showSaved(el("div", { class: "empty" }, el("h2", { text: "No saved chats" }),
+      el("p", { class: "muted", text: S.state.settings.agent.save_chats
+        ? "Chats are saved in ~/.localcua/chats on this Mac as you go."
+        : "Saving chats is off. Turn it on in Settings." })));
+    return;
+  }
+  showSaved(el("div", { class: "card" }, ...chats.map((c) => {
+    const current = c.id === S.state.chat_id;
+    return el("div", { class: "item" },
+      el("div", { class: "grow" }, el("b", { text: c.title }), " ", current ? el("span", { class: "badge accent", text: "current" }) : null,
+        el("div", { class: "meta", text: `${new Date(c.updated * 1000).toLocaleString()} · ${c.messages} message${c.messages === 1 ? "" : "s"}` })),
+      el("div", { class: "row" },
+        el("button", { class: "btn small", onclick: () => (current ? showLive() : openChat(c)) }, "Open"),
+        el("button", { class: "btn small danger ghost", onclick: async () => {
+          if (!confirm("Delete this saved chat from this Mac?")) return;
+          await api(`/api/chats/${c.id}`, "DELETE");
+          openChatList();
+        } }, "Delete")));
+  })));
+}
+
+async function openChat(c) {
+  const { events } = await api(`/api/chats/${c.id}`);
+  const live = [messages, S.run];
+  const box = el("div");
+  messages = box; S.run = null; S.replaying = true;
+  try { events.forEach(handle); } finally { [messages, S.run] = live; S.replaying = false; }
+  $$("[data-req] button, [data-req] input", box).forEach((b) => { b.disabled = true; });
+  showSaved(el("div", { class: "muted small", text: `Saved chat from ${new Date(c.started * 1000).toLocaleString()} (read only)` }),
+    ...box.childNodes);
+}
+
+$("#saved-chats").addEventListener("click", () => {
+  if (savedBox.classList.contains("hidden")) openChatList().catch((e) => toast(e.message));
+  else showLive();
 });
 
 function newRunCard(ev) {
@@ -743,14 +830,15 @@ function ensureRun(ev) { if (!S.run) newRunCard(ev || {}); return S.run; }
 function stepRow(ev) {
   const a = ev.args || {};
   const label = TOOL_LABEL[ev.tool] || ev.tool;
-  let detail = a.element || a.text || a.keys || a.url || a.name || a.command || a.script || a.path || a.question || a.fact || a.direction || "";
+  let detail = (a.ref !== undefined ? `[${a.ref}] ` : "") + (a.element || a.text || a.option || a.keys || a.url || a.filename || a.template || a.name || a.command || a.script || a.path || a.question || a.fact || a.direction || "");
   if (ev.tool === "type" && a.press_enter) detail += " ⏎";
   const fast = ev.fast ? el("span", { class: "fast", title: `${ev.fast.note || ""} ${ev.fast.latency_ms} ms`, text: `⚡ ${ev.fast.decider} ${Math.round(ev.fast.confidence * 100)}%` }) : null;
-  return el("div", { class: "step" }, el("span", { class: "n", text: ev.step }),
+  return el("div", { class: `step${ev.scout ? " scout" : ""}` }, el("span", { class: "n", text: ev.scout ? `🔍${ev.step}` : ev.step }),
     el("div", {}, el("span", { class: "tool", text: label }), fast, " ", el("span", { text: String(detail).slice(0, 160) }), el("div", { class: "res" })));
 }
 
 function requestCard(ev, kind) {
+  if (!S.replaying) showLive();  // the agent is waiting on you: bring the live chat back
   const run = ensureRun(ev);
   const box = el("div", { class: "request", "data-req": ev.request_id });
   if (kind === "approval") {
@@ -824,7 +912,7 @@ function handle(ev) {
       const run = ensureRun(ev);
       run.img.src = ev.image;
       run.shot.classList.remove("hidden");
-      run.status.textContent = `Step ${ev.step} · thinking…`;
+      run.status.textContent = ev.scout ? `Scouting ${ev.scout} · ${ev.step} · thinking…` : `Step ${ev.step} · thinking…`;
       run.thinking = null;
       break;
     }
@@ -845,7 +933,7 @@ function handle(ev) {
       run.lastStep = stepRow(ev);
       run.steps.append(run.lastStep);
       run.thinking = null;  // the next thinking belongs to the next step
-      run.status.textContent = `Step ${ev.step} · ${TOOL_LABEL[ev.tool] || ev.tool}`;
+      run.status.textContent = `${ev.scout ? `Scouting ${ev.scout} · ` : "Step "}${ev.step} · ${TOOL_LABEL[ev.tool] || ev.tool}`;
       run.steps.scrollTop = run.steps.scrollHeight;
       break;
     }
@@ -854,10 +942,32 @@ function handle(ev) {
       if (run.lastStep) $(".res", run.lastStep).textContent = [ev.result, ev.context].filter(Boolean).join(" · ").slice(0, 300);
       break;
     }
+    case "scout_started": {
+      const run = ensureRun(ev);
+      run.steps.append(el("div", { class: "note" }, el("span", { class: "muted", text: `🔍 Scouting ${ev.domain} first: up to ${ev.steps} read-only actions`
+        + (ev.sitemap_pages ? `, its sitemap lists ${ev.sitemap_pages} pages` : "") + "." })));
+      break;
+    }
+    case "scout_finished": {
+      const run = ensureRun(ev);
+      run.steps.append(el("div", { class: "note" },
+        el("span", { class: "muted", text: ev.rules.length ? `Saved ${ev.rules.length} rules for ${ev.domain} (${ev.pages} pages opened): ` : `Scouting ${ev.domain} found nothing to save.` }),
+        ...ev.rules.map((t) => el("span", { class: "chip", text: t }))));
+      run.steps.scrollTop = run.steps.scrollHeight;
+      break;
+    }
+    case "file": {
+      const run = ensureRun(ev);
+      run.steps.append(el("div", { class: "note" }, el("span", { class: "muted", text: "📄 Saved " }),
+        el("span", { class: "chip", text: ev.name, title: ev.path }), " ",
+        el("button", { class: "btn small", onclick: () => api("/api/reveal", "POST", { path: ev.path }).catch((e) => toast(e.message)) }, "Show in Finder")));
+      run.steps.scrollTop = run.steps.scrollHeight;
+      break;
+    }
     case "approval": requestCard(ev, "approval"); break;
     case "question": requestCard(ev, "question"); break;
     case "resolved":
-      $$(`[data-req="${ev.request_id}"]`).forEach((n) => { n.classList.add("done"); $$("button, input", n).forEach((b) => { b.disabled = true; }); });
+      $$(`[data-req="${ev.request_id}"]`, messages).forEach((n) => { n.classList.add("done"); $$("button, input", n).forEach((b) => { b.disabled = true; }); });
       break;
     case "recalled": {
       const run = ensureRun(ev);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import threading
 import time
 from dataclasses import dataclass
@@ -132,6 +133,51 @@ def download_file(
             client.close()
 
 
+# -- files you already have elsewhere ---------------------------------------------------
+
+# Folders where you may already keep model files. A file there with the same name and
+# exact size is linked into place instead of being downloaded again.
+LOCAL_COPY_DIRS = ("~/models", "~/.cache/huggingface/hub")
+
+
+def find_local_copy(filename: str, size: int, roots: Optional[tuple[str, ...]] = None) -> Optional[Path]:
+    name = posixpath.basename(filename)
+    if not name or size <= 0:
+        return None
+    for root in LOCAL_COPY_DIRS if roots is None else roots:
+        base = Path(root).expanduser()
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            if name not in filenames:
+                continue
+            path = Path(dirpath, name).resolve()  # the Hugging Face cache links to blobs
+            try:
+                if path.is_file() and path.stat().st_size == size:
+                    return path
+            except OSError:
+                continue
+    return None
+
+
+def link_local_copy(dest: Path, filename: str, size: int,
+                    roots: Optional[tuple[str, ...]] = None) -> Optional[Path]:
+    """Put an identical file you already have at ``dest``: a hard link, which takes no
+    extra disk space, or a symlink across volumes. Returns the file it used."""
+    if dest.exists() or dest.is_symlink():
+        return None
+    src = find_local_copy(filename, size, roots)
+    if src is None:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dest)
+    except OSError:
+        dest.symlink_to(src)
+    return src
+
+
 # -- builds: what to fetch, where it lives, what is on disk --------------------------
 
 REGISTRY = "downloads.json"
@@ -236,8 +282,10 @@ def delete_build(models_dir: Path, build: Build) -> float:
             targets.append(files.mmproj)
         for p in targets:
             for q in (p, p.with_name(p.name + ".part")):
-                if q.exists() and str(q) not in shared:
-                    freed += q.stat().st_size
+                if (q.exists() or q.is_symlink()) and str(q) not in shared:
+                    # A link to a file you keep elsewhere frees nothing; that file stays.
+                    if not q.is_symlink() and q.stat().st_nlink <= 1:
+                        freed += q.stat().st_size
                     q.unlink()
         # tidy empty folders up to the models directory
         for p in targets:
@@ -275,6 +323,7 @@ def download_build(
         def report(_label, done, _total, base=done_before):
             if progress:
                 progress(f"{label}: file {i} of {len(jobs)}", base + done, max(total, base + done))
+        link_local_copy(dest, name, size)
         download_file(repo, name, dest, label=label, progress=report, cancel=cancel, client=client)
         done_before += dest.stat().st_size
     _register(models_dir, build, complete=True)

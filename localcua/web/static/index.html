@@ -34,6 +34,7 @@
           <div class="muted small" id="chat-sub">Ask for a task on your Mac. The agent sees your screen and acts with the permissions you grant.</div>
         </div>
         <div class="row">
+          <button class="btn ghost" id="saved-chats">Saved chats</button>
           <button class="btn ghost" id="new-chat">New chat</button>
         </div>
       </header>
@@ -46,6 +47,7 @@
           <p class="muted small">Stop the agent anytime: press <kbd>Esc</kbd> twice, slam the mouse into the top-left corner, or press Stop.</p>
         </div>
       </div>
+      <div class="messages hidden" id="chat-saved"></div>
       <form class="composer" id="composer">
         <textarea id="input" rows="1" placeholder="Message the agent…" autocomplete="off"></textarea>
         <button class="btn primary" id="send" type="submit">Send</button>
@@ -223,6 +225,12 @@
           <pre class="log hidden" id="fd-preview"></pre>
         </div>
         <div class="card"><h3>Learning</h3><div class="form grid2" id="set-learning"></div></div>
+        <div class="card"><h3>Documents</h3>
+          <p class="muted small">Word, PowerPoint and Excel: the agent writes real .docx, .pptx and .xlsx files, fills your templates, restyles decks and reads documents. Saving a file follows <i>Write files in allowed folders</i> on the Permissions tab.</p>
+          <div class="form grid2" id="set-office"></div></div>
+        <div class="card"><h3>Agent browser</h3>
+          <p class="muted small" id="browser-note">A separate browser with its own profile (~/.localcua/browser) that the agent drives with Playwright: faster and more reliable on websites than clicking pixels. Sign in to sites there once if a task needs it.</p>
+          <div class="form grid2" id="set-browser"></div></div>
         <div class="card"><h3>Model server</h3>
           <p class="muted small">Changes apply the next time the server starts. To use LM Studio, vLLM or another OpenAI-compatible server instead of llama.cpp, set its base URL.</p>
           <div class="form grid2" id="set-server"></div></div>

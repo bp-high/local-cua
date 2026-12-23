@@ -401,6 +401,15 @@ class MemoryStore:
                                  -r["updated_at"]))
         return hits[:limit]
 
+    def site_guide(self, domain: str) -> Optional[dict]:
+        """The rules a scouting run wrote for this website, if any (disabled ones count too,
+        so a guide you switched off is not silently written again)."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM knowledge WHERE source='recce' AND lower(scope)=lower(?) "
+                "ORDER BY updated_at DESC LIMIT 1", (domain,)).fetchone()
+        return dict(row) if row else None
+
     def search(self, text: str, exclude: Iterable[int] = (), limit: int = 6) -> list[dict]:
         words = keywords(text)
         if not words:
@@ -564,6 +573,9 @@ def format_knowledge(items: list[dict]) -> str:
                     "    " + ln for ln in it["body"].splitlines() if ln.strip()))
             elif it["kind"] == "lesson":
                 lines.append(f"- Lesson: {it['body']}")
+            elif "\n" in it["body"].strip():  # a site guide: one rule per line
+                lines.append(f"- {it['title']}\n" + "\n".join(
+                    "    " + ln.strip() for ln in it["body"].splitlines() if ln.strip()))
             else:
                 lines.append(f"- {it['body']}")
     return "\n".join(lines)

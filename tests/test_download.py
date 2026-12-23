@@ -154,3 +154,30 @@ def test_mlx_build_downloads_the_model_folder(tmp_path):
     assert files.mmproj is None
     assert files.primary == tmp_path / "abenzerps__Holo4-27B-MLX" / "Holo4-27B-MLX-4bit"
     assert (files.primary / "config.json").exists() and files.exist()
+
+
+def test_a_copy_you_already_have_is_linked_not_downloaded(tmp_path):
+    from localcua.models.download import find_local_copy, link_local_copy
+
+    mine = tmp_path / "my-models" / "unsloth-inkling"
+    mine.mkdir(parents=True)
+    (mine / "IQ3_M.gguf").write_bytes(b"w" * 100)
+    (tmp_path / "my-models" / ".cache").mkdir()
+    (tmp_path / "my-models" / ".cache" / "mmproj.f16.gguf").write_bytes(b"m" * 20)  # hidden: ignored
+    roots = (str(tmp_path / "my-models"),)
+    assert find_local_copy("IQ3_M.gguf", 99, roots) is None  # size must match exactly
+    assert find_local_copy("mmproj.f16.gguf", 20, roots) is None
+
+    b = gguf_build("IQ3_M")
+    b.files[0]["size"] = 100
+    files = build_files(tmp_path / "models", b)
+    assert link_local_copy(files.weights[0], b.files[0]["path"], 100, roots) == mine / "IQ3_M.gguf"
+    assert files.weights[0].stat().st_nlink == 2  # a hard link: no second copy on disk
+    log = []
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: (log.append((r.method, r.url.path)), sized_server({"IQ3_M.gguf": 100})(r))[1]))
+    download_build(tmp_path / "models", b, client=client)
+    assert ("GET", "/r/repo/resolve/main/IQ3_M.gguf") not in log  # only the vision encoder came down
+
+    assert delete_build(tmp_path / "models", b) == 0.0  # deleting frees nothing ...
+    assert (mine / "IQ3_M.gguf").read_bytes() == b"w" * 100  # ... and your copy stays

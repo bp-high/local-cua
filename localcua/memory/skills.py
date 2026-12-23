@@ -9,6 +9,7 @@ A skill file looks like this::
     sites: concur.com
     always: false
     enabled: true
+    tools: browser_open
     ---
     1. Open https://www.concursolutions.com and ...
 
@@ -16,6 +17,8 @@ A skill file looks like this::
 and loads the body when it fits the task. A skill whose ``apps``/``sites`` match
 the app or website on screen, or whose name and description share keywords with
 the task, is loaded automatically. ``always: true`` loads it on every run.
+``tools`` lists tools the skill needs: it is left out when any of them is not
+offered, e.g. the browser_* tools when Playwright is not installed.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from localcua.memory.store import keywords, scope_matches
 
 NAME_RE = re.compile(r"[^a-z0-9-]+")
 MAX_INJECTED = 3
+FIRST_STARTERS = ("finder-and-files.md", "web-browsing.md")
 MAX_INJECTED_CHARS = 5000
 
 
@@ -56,6 +60,7 @@ class Skill:
     sites: list[str] = field(default_factory=list)
     always: bool = False
     enabled: bool = True
+    tools: list[str] = field(default_factory=list)  # needs these tools; skipped without them
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -80,6 +85,7 @@ def parse_skill(text: str, fallback_name: str = "skill") -> Skill:
         sites=_split_list(meta.get("sites", "")),
         always=_truthy(meta.get("always", "false")),
         enabled=_truthy(meta.get("enabled", "true")),
+        tools=_split_list(meta.get("tools", "")),
     )
 
 
@@ -92,7 +98,8 @@ def render_skill(skill: Skill) -> str:
         f"sites: {', '.join(skill.sites)}\n"
         f"always: {str(skill.always).lower()}\n"
         f"enabled: {str(skill.enabled).lower()}\n"
-        "---\n\n"
+        + (f"tools: {', '.join(skill.tools)}\n" if skill.tools else "")
+        + "---\n\n"
         f"{skill.body.strip()}\n"
     )
 
@@ -103,15 +110,24 @@ class SkillLibrary:
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def seed_starters(self) -> None:
+        """Copy each starter skill once. New starters arrive with updates; one you deleted
+        does not come back (the marker lists the ones already copied)."""
         marker = self.dir / ".seeded"
+        seeded: set[str] = set()
         if marker.exists():
-            return
+            seeded = {ln.strip() for ln in marker.read_text().splitlines() if ln.strip().endswith(".md")}
+            if not seeded:  # written by an older version, which copied these two
+                seeded = set(FIRST_STARTERS)
         starters = resources.files("localcua.memory").joinpath("starter_skills")
         for item in starters.iterdir():
-            if item.name.endswith(".md") and not (self.dir / item.name).exists():
+            if not item.name.endswith(".md") or item.name in seeded:
+                continue
+            if not (self.dir / item.name).exists():
                 with resources.as_file(item) as src:
                     shutil.copy(src, self.dir / item.name)
-        marker.write_text("starter skills copied; delete files you do not want\n")
+            seeded.add(item.name)
+        marker.write_text("# starter skills copied here; delete files you do not want\n"
+                          + "\n".join(sorted(seeded)) + "\n")
 
     def all(self) -> list[Skill]:
         skills = []
@@ -172,16 +188,20 @@ class SkillLibrary:
         desc_words = set(keywords(skill.description)) - {"task", "tasks", "when", "user"}
         return len(desc_words & task_words) >= 2
 
-    def select(self, task: str, scopes: Iterable[str],
-               exclude: Iterable[str] = ()) -> tuple[list[Skill], list[Skill]]:
-        """Split enabled skills into (load now, list in the index)."""
+    def select(self, task: str, scopes: Iterable[str], exclude: Iterable[str] = (),
+               tools: Optional[Iterable[str]] = None) -> tuple[list[Skill], list[Skill]]:
+        """Split enabled skills into (load now, list in the index). With ``tools``, skills
+        that need a tool not in it are left out of both."""
         scopes = list(scopes)
         excluded = set(exclude)
+        offered = set(tools) if tools is not None else None
         inject: list[Skill] = []
         rest: list[Skill] = []
         used = 0
         for s in self.enabled():
             if s.name in excluded:
+                continue
+            if offered is not None and not set(s.tools) <= offered:
                 continue
             wanted = s.always or self.matches_context(s, scopes) or self.matches_task(s, task)
             if wanted and len(inject) < MAX_INJECTED and used + len(s.body) <= MAX_INJECTED_CHARS:
