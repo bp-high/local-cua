@@ -20,7 +20,7 @@ from localcua.models.hub import HubIndex
 from localcua.models.server import build_command, mlx_command
 from localcua.system import default_gpu_fraction
 
-# A 24 GB M5 Pro: Metal may use ~2/3 of RAM by default; raising leaves 5 GB for macOS.
+# A 24 GB Mac: Metal may use ~2/3 of RAM by default; raising leaves 5 GB for macOS.
 RAM = 24.0
 DEFAULT_LIMIT = RAM * default_gpu_fraction(RAM)
 RAISED = RAM - 5

@@ -275,7 +275,7 @@ INKLING_2_MINI = ModelSpec(
     commercial_use=True,
     architecture="Looped Mixture-of-Experts, 26.4B total / 3.4B active (middle 12 layers run 3 times)",
     summary="Optional. Thinking Machines Lab's general-purpose model that sees images and calls "
-    "tools. Not trained for computer use the way Holo4 is: on a 24 GB M5 Pro it generated about "
+    "tools. Not trained for computer use the way Holo4 is: on a 24 GB Mac it generated about "
     "30 tokens/s against Holo4 35B-A3B's 88, and needs much more memory for its context.",
     speed="medium",
     benchmarks={"ScreenSpot Pro": 76.5},
@@ -297,7 +297,7 @@ INKLING_2_MINI = ModelSpec(
                        "llama.cpp into ~/models/llama-unsloth/llama.cpp/, or set its llama-server "
                        "as the server binary in Settings."),
     no_thinking_effort="none",
-    # Measured on a 24 GB M5 Pro with Unsloth's build: 4.4 GB of KV cache and compute buffers
+    # Measured on a 24 GB Mac with Unsloth's build: 4.4 GB of KV cache and compute buffers
     # at 32k without images (its looped layers make the buffers large), plus the image encoder's.
     overhead_gb=4.5,
     # Without this it sometimes answers in screenshot pixels (3 of 6 clicks in a test); with it,

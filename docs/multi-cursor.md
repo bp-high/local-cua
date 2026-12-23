@@ -84,7 +84,7 @@ works unchanged.
 
 ### The model is the bottleneck
 
-Every lane shares one GPU. Measured on this 24 GB M5 Pro with Holo4 35B-A3B IQ3_XXS:
+Every lane shares one GPU. Measured on a 24 GB M-series Pro Mac with Holo4 35B-A3B IQ3_XXS:
 
 | | Value |
 | --- | --- |
