@@ -34,11 +34,11 @@ fi
 "$PY" -m venv .venv
 .venv/bin/python -m pip install --upgrade pip >/dev/null
 if [[ "$(uname)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-  .venv/bin/python -m pip install -e ".[window,mlx]"   # MLX builds need Apple Silicon
+  .venv/bin/python -m pip install -e ".[window,mlx,browser,office]"   # MLX builds need Apple Silicon
 elif [[ "$(uname)" == "Darwin" ]]; then
-  .venv/bin/python -m pip install -e ".[window]"
+  .venv/bin/python -m pip install -e ".[window,browser,office]"
 else
-  .venv/bin/python -m pip install -e .
+  .venv/bin/python -m pip install -e ".[browser,office]"
 fi
 
 cat <<'EOF'
@@ -48,6 +48,9 @@ localcua is installed.
   source .venv/bin/activate
   localcua setup            # pick and download a model in the terminal (or use the app)
   localcua app --window     # open the app in its own window
+
+Optional: python -m playwright install chromium   # a separate browser app for the agent
+(without it, the agent's browser is your installed Chrome, with its own profile)
 
 The first time the agent acts, macOS asks for Screen Recording and Accessibility
 permission for the app that runs localcua (Terminal, iTerm, or Python).
