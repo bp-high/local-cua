@@ -1,0 +1,76 @@
+name: Release
+
+# Push a tag like v0.2.0 (scripts/release.sh does it) to build and publish a release.
+# Run it by hand from the Actions tab to build and check everything without publishing.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14  # Apple silicon; hdiutil builds the disk image
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Check the version
+        id: version
+        run: |
+          v=$(python -c 'import re, pathlib; print(re.search(r"__version__ = \"(.+?)\"", pathlib.Path("localcua/__init__.py").read_text()).group(1))')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$v" ]]; then
+            echo "::error::The tag $GITHUB_REF_NAME doesn't match the version $v in localcua/__init__.py"
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          python -m pip install -e ".[dev,browser,office]" build
+          python -m pytest -q
+
+      - name: Build, then install from the disk image to check it
+        run: PYTHON=python scripts/build_release.sh --check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localcua-${{ steps.version.outputs.version }}
+          path: dist/
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          {
+            echo "## Install"
+            echo
+            echo "**Download** [localcua-$V-macos.dmg]($base/localcua-$V-macos.dmg), open it, and double-click **Install localcua**."
+            echo "If macOS says it can't be opened, right-click it, choose **Open**, then **Open** again."
+            echo
+            echo "**Or in Terminal:**"
+            echo
+            echo '```bash'
+            echo "curl -fsSL $base/install.sh | bash"
+            echo '```'
+            echo
+            echo "Needs a Mac with Apple silicon, macOS 13 or newer, and [Homebrew](https://brew.sh)."
+            echo "Checksums of every file are in \`SHA256SUMS\`."
+            echo
+            echo "## Changes"
+            echo
+            git log --format='- %s' ${prev:+$prev..}"$GITHUB_REF_NAME"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "localcua $V" --notes-file notes.md

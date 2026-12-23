@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "localcua"
-version = "0.1.0"
+dynamic = ["version"]  # from localcua/__init__.py
 description = "A local computer-use agent for macOS, powered by H Company's Holo4 models, that learns your apps and websites as you use it."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
   "fastapi>=0.110",
   "uvicorn>=0.29",
@@ -31,8 +32,16 @@ browser = ["playwright>=1.50"]
 office = ["python-docx>=1.1", "python-pptx>=1.0", "openpyxl>=3.1"]
 dev = ["pytest>=8.0"]
 
+[project.urls]
+Homepage = "https://github.com/bp-high/local-cua"
+Releases = "https://github.com/bp-high/local-cua/releases"
+Issues = "https://github.com/bp-high/local-cua/issues"
+
 [project.scripts]
 localcua = "localcua.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "localcua.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["localcua*"]
