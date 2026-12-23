@@ -8,6 +8,8 @@ Tell it what you want done. It looks at your screen, clicks, types, browses and 
 for you, using an open model on your own hardware. It also gets better at your apps the more
 you use it.
 
+[![Latest release](https://img.shields.io/github/v/release/bp-high/local-cua?label=release)](https://github.com/bp-high/local-cua/releases/latest)
+[![Tests](https://github.com/bp-high/local-cua/actions/workflows/ci.yml/badge.svg)](https://github.com/bp-high/local-cua/actions/workflows/ci.yml)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20silicon-black?logo=apple)](#requirements)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#requirements)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -37,21 +39,46 @@ you use it.
 
 ### Requirements
 
-- A Mac with Apple silicon (M1 or later). 24 GB of memory or more is recommended (see
-  [Choosing a model](#choosing-a-model)).
-- [Homebrew](https://brew.sh) and Python 3.10 or newer.
+- A Mac with Apple silicon (M1 or later) and macOS 13 or newer. 24 GB of memory or more is
+  recommended (see [Choosing a model](#choosing-a-model)).
+- [Homebrew](https://brew.sh). The installer uses it for llama.cpp and, if needed, Python.
 - About 15–20 GB of free disk space for a model.
 
 ### 1. Install
 
+**Download (easiest).** Get `localcua-<version>-macos.dmg` from the
+[latest release](https://github.com/bp-high/local-cua/releases/latest), open it, and double-click
+**Install localcua**. If macOS says it can't be opened, right-click it, choose **Open**, then
+**Open** again.
+
+**Or in Terminal, in one line:**
+
+```bash
+curl -fsSL https://github.com/bp-high/local-cua/releases/latest/download/install.sh | bash
+```
+
+Either way, the installer:
+- installs llama.cpp with Homebrew if it is missing;
+- checks the download against its published SHA-256;
+- installs localcua into its own Python environment;
+- adds a **localcua** app to `~/Applications` and a `localcua` command to `~/.local/bin`.
+
+Add `--with-chromium` (after `bash -s --`) to also download a separate browser for the agent.
+
+<details>
+<summary><b>Or install from source</b></summary>
+
 ```bash
 git clone https://github.com/bp-high/local-cua.git
 cd local-cua
-./scripts/install.sh            # llama.cpp via Homebrew, plus a Python environment
+./scripts/install.sh            # llama.cpp via Homebrew, plus a Python environment in .venv
 source .venv/bin/activate
 ```
+</details>
 
 ### 2. Open the app
+
+Open **localcua** from `~/Applications` or Spotlight, or run:
 
 ```bash
 localcua app --window           # its own window; or just `localcua` for a browser tab
@@ -402,6 +429,21 @@ in the background is planned; see [docs/multi-cursor.md](docs/multi-cursor.md).
 </details>
 
 <details>
+<summary><b>How do I update or uninstall?</b></summary>
+
+To update, install a newer release the same way. It replaces the old one and keeps your settings.
+To uninstall:
+
+```bash
+curl -fsSL https://github.com/bp-high/local-cua/releases/latest/download/install.sh | bash -s -- --uninstall
+```
+
+That removes the app, the command and its Python environment. Your settings, memory, chats and
+models stay in `~/.localcua` until you delete that folder. Models can be large, so check *Model →
+Downloaded models* first.
+</details>
+
+<details>
 <summary><b>Does anything leave my Mac?</b></summary>
 
 Not by default. See [What stays on your Mac](#privacy-and-safety).
@@ -426,6 +468,19 @@ python scripts/readme_screenshots.py   # regenerate the screenshots in this READ
 | `localcua/decide` | The fast deciders and their router |
 | `localcua/models` | The model catalog, downloads and model servers |
 | `localcua/web` | The app and its UI |
+
+### Releasing
+
+```bash
+scripts/release.sh 0.2.0 --push       # set the version, test, commit, tag v0.2.0 and push
+```
+
+Pushing a `v*` tag starts the [Release workflow](.github/workflows/release.yml) on an
+Apple-silicon runner. It checks that the tag matches `localcua/__init__.py` and runs the tests. It
+builds the package, the disk image and the one-line installer (`scripts/build_release.sh`), and
+installs from the disk image to check it. Then it publishes a GitHub Release with the files and
+their `SHA256SUMS`. Run `scripts/build_release.sh --check` locally to try the same build, or run the
+workflow by hand from the Actions tab to build and check without publishing.
 
 Contributions are welcome: open an issue to discuss a change, keep pull requests focused, and add
 tests for new behaviour.
