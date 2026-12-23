@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14  # Apple silicon; hdiutil builds the disk image
+    runs-on: macos-latest  # Apple silicon; hdiutil builds the disk image
     steps:
       - uses: actions/checkout@v4
         with:
